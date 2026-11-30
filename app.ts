@@ -22,6 +22,7 @@ const options = program.opts();
 const eventNames: string[] = [
     discordEvents.MessageCreate,
     discordEvents.MessageDelete,
+    discordEvents.MessageBulkDelete,
     discordEvents.MessageUpdate,
     discordEvents.ThreadCreate,
     discordEvents.ThreadDelete,

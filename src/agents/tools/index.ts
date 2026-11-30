@@ -19,4 +19,9 @@ export {
     createDiscordSendMessages,
     createDiscordChannelSearch,
 } from "./discord.ts";
-export {createDiscussionGetHotTopics, createDiscussionSearchTool} from "./discussion.ts";
+export {
+    createDiscussionGetHotTopics,
+    createDiscussionSearchTool,
+    createDiscussionGetDetailTool,
+    createDiscussionListBoardsTool,
+} from "./discussion.ts";
