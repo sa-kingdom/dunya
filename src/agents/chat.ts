@@ -5,7 +5,7 @@ import {ChatOpenAI} from "@langchain/openai";
 import {MemorySaver} from "@langchain/langgraph";
 
 import {get, getFallback, getMust} from "../config.ts";
-import {toPromptWithContext} from "../utils/text.ts";
+import {extractTextFromMessageContent, toPromptWithContext} from "../utils/text.ts";
 import Soul from "../models/soul.ts";
 
 import {
@@ -245,7 +245,10 @@ export async function chatWithAI(
     for (const msg of newMessages) {
         const type = msg.type;
         if (type === "ai" && msg.content) {
-            responseText = typeof msg.content === "string" ? msg.content : JSON.stringify(msg.content);
+            const extracted = extractTextFromMessageContent(msg.content).trim();
+            if (extracted) {
+                responseText = extracted;
+            }
         }
     }
 
