@@ -33,7 +33,7 @@ interface Author {
 }
 
 interface Tag {
-    id: number;
+    id: number | string;
     name: string;
     slug: string;
     color: string | null;
@@ -154,6 +154,28 @@ function jsonResponse(data: unknown, status: StatusCodes = StatusCodes.OK): Resp
 }
 
 /**
+ * Map synced Discord board tags into the API tag shape.
+ * @param rawTags - Raw JSON tags stored on a Discord discussion row.
+ * @returns Normalized Tag payloads.
+ */
+function mapDiscordTags(rawTags: unknown): Tag[] {
+    if (!Array.isArray(rawTags)) {
+        return [];
+    }
+    return rawTags
+        .filter((item): item is {id: string; name: string} =>
+            Boolean(item && typeof item === "object" && "id" in item && "name" in item),
+        )
+        .map((item) => ({
+            id: String(item.id),
+            name: String(item.name),
+            slug: String(item.name).toLowerCase().replace(/\s+/g, "-"),
+            color: null,
+            icon: null,
+        }));
+}
+
+/**
  * Map a synced Discord discussion (with author) into the API payload shape.
  * @param raw - Plain discussion record including the joined user.
  * @returns Discussion payload.
@@ -170,7 +192,7 @@ function mapDiscordDiscussion(raw: Record<string, unknown>): DiscussionPayload {
         memberCount: Number(raw.memberCount ?? 0),
         createdAt: toIso(raw.createdAt) ?? "",
         updatedAt: toIso(raw.updatedAt) ?? "",
-        tags: [],
+        tags: mapDiscordTags(raw.tags),
     };
 }
 

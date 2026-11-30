@@ -1,5 +1,5 @@
 import {Events, ChannelType, AnyThreadChannel} from "discord.js";
-import {useClient} from "../init/discord.ts";
+import {useClient, syncSingleThread} from "../init/discord.ts";
 import {emitWebhookEvent} from "../init/webhook.ts";
 import {getMust} from "../config.ts";
 import Discussion, {threadToDiscussion} from "../models/discussion.ts";
@@ -20,12 +20,21 @@ export default (): void => {
             return;
         }
 
-        await Discussion.create(threadToDiscussion(thread));
+        try {
+            await Discussion.upsert(threadToDiscussion(thread));
 
-        void emitWebhookEvent("thread.created", {
-            id: thread.id,
-            discussionId: thread.id,
-            data: {name: thread.name, userId: thread.ownerId},
-        });
+            // Sync starter message and any early replies to avoid race conditions
+            await syncSingleThread(thread, false).catch((error) => {
+                console.warn("Failed to sync initial thread messages:", error);
+            });
+
+            void emitWebhookEvent("thread.created", {
+                id: thread.id,
+                discussionId: thread.id,
+                data: {name: thread.name, userId: thread.ownerId},
+            });
+        } catch (error) {
+            console.error("Failed to handle threadCreate:", error);
+        }
     });
 };

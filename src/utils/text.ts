@@ -1,5 +1,8 @@
+const FENCE_REGEX = /^(`{3,})([^\n]*)$/;
+
 /**
- * Slice the message content into multiple snippets.
+ * Slice the message content into multiple snippets while keeping Markdown
+ * fenced code blocks balanced across chunk boundaries.
  * @param content - The content to slice.
  * @param maxLength - The maximum length of each snippet.
  * @param separator - The separator to split the content.
@@ -16,57 +19,96 @@ export function sliceContent(
 
     const snippets: string[] = [];
     let current = "";
+    let activeFence: {marker: string; header: string} | null = null;
 
-    // Helper: flush current buffer into snippets
-    const flushCurrent = () => {
-        const trimmed = current.trim();
-        if (trimmed) snippets.push(trimmed);
-        current = "";
-    };
+    const closingOverhead = (): number =>
+        activeFence ? activeFence.marker.length + 1 : 0;
 
-    // Helper: split a very long string into maxLength chunks
-    const splitIntoChunks = (str: string) => {
-        for (let i = 0; i < str.length; i += maxLength) {
-            const part = str.slice(i, i + maxLength).trim();
-            if (part) snippets.push(part);
-        }
-    };
-
-    // Helper: try to append a line (with separator when appropriate)
-    const appendLine = (lineWithSep: string) => {
-    // If it fits, append
-        if (!current || current.length + lineWithSep.length <= maxLength) {
-            current = current ? current + lineWithSep : lineWithSep;
+    // Helper: flush current buffer into snippets, closing any open code fence
+    const flushCurrent = (reopenNext: boolean = false) => {
+        if (!current.trim()) {
+            current = "";
             return;
         }
-
-        // Otherwise flush and then handle the line
-        flushCurrent();
-        if (lineWithSep.length <= maxLength) {
-            current = lineWithSep;
+        if (activeFence && reopenNext) {
+            const closing = `\n${activeFence.marker}`;
+            snippets.push(`${current.trimEnd()}${closing}`);
+            current = `${activeFence.header}\n`;
         } else {
-            splitIntoChunks(lineWithSep);
+            snippets.push(current.trim());
+            current = "";
         }
     };
 
-    // Process source by lines to keep separator awareness
+    // Helper: split a very long single line into maxLength chunks
+    const splitIntoChunks = (str: string) => {
+        const effectiveMax = Math.max(
+            maxLength - closingOverhead() - (activeFence ? activeFence.header.length + 1 : 0),
+            1,
+        );
+        for (let i = 0; i < str.length; i += effectiveMax) {
+            const part = str.slice(i, i + effectiveMax);
+            const hasMore = i + effectiveMax < str.length;
+            if (activeFence) {
+                const prefix = current.endsWith(`${activeFence.header}\n`) ?
+                    current :
+                    `${activeFence.header}\n`;
+                const body = `${prefix}${part}`;
+                if (hasMore) {
+                    snippets.push(`${body.trimEnd()}\n${activeFence.marker}`);
+                    current = `${activeFence.header}\n`;
+                } else {
+                    current = body;
+                }
+            } else {
+                const trimmed = part.trim();
+                if (trimmed) snippets.push(trimmed);
+            }
+        }
+    };
+
+    // Track fence state transitions on a line
+    const updateFenceState = (rawLine: string) => {
+        const match = rawLine.trim().match(FENCE_REGEX);
+        if (!match) return;
+        const marker = match[1];
+        if (!activeFence) {
+            activeFence = {marker, header: rawLine.trim()};
+        } else if (marker.length >= activeFence.marker.length && match[2].trim() === "") {
+            activeFence = null;
+        }
+    };
+
+    // Process source by lines to keep separator and fence awareness
     const lines = content.split(separator);
     for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         const isLast = i === lines.length - 1;
         const lineWithSep = isLast ? line : line + separator;
+        const maxWithFence = Math.max(maxLength - closingOverhead(), 1);
 
-        // Guard: if a single piece is too long
-        // and current is empty, split directly
-        if (!current && lineWithSep.length > maxLength) {
+        if (!current && lineWithSep.length > maxWithFence) {
             splitIntoChunks(lineWithSep);
+            updateFenceState(line);
             continue;
         }
 
-        appendLine(lineWithSep);
+        if (!current || current.length + lineWithSep.length <= maxWithFence) {
+            current = current ? current + lineWithSep : lineWithSep;
+        } else {
+            flushCurrent(Boolean(activeFence));
+            const nextLimit = Math.max(maxLength - closingOverhead(), 1);
+            if (current.length + lineWithSep.length <= nextLimit) {
+                current = current ? current + lineWithSep : lineWithSep;
+            } else {
+                splitIntoChunks(lineWithSep);
+            }
+        }
+
+        updateFenceState(line);
     }
 
-    flushCurrent();
+    flushCurrent(false);
     return snippets;
 }
 

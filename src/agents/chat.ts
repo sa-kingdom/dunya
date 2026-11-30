@@ -28,6 +28,8 @@ import {
     createKnowledgeRetrievalTool,
     createDiscussionGetHotTopics,
     createDiscussionSearchTool,
+    createDiscussionGetDetailTool,
+    createDiscussionListBoardsTool,
 } from "./tools/index.ts";
 
 // Define the system prompt with a clear and authoritative persona for the agent
@@ -35,6 +37,46 @@ const systemPrompt = readFileSync("settings.txt", "utf-8").trim();
 
 // Configure the checkpointer for persistent state management across interactions
 const checkpointer = new MemorySaver();
+
+// Track per-channel conversation epochs and turn counts to bound in-memory state
+const MAX_TURNS_PER_EPOCH = 30;
+const threadEpochs = new Map<string, number>();
+const threadTurnCounts = new Map<string, number>();
+
+/**
+ * Resolve the active LangGraph thread ID for a channel, rotating epochs
+ * automatically when a conversation exceeds MAX_TURNS_PER_EPOCH turns.
+ * @param channelId - Discord channel ID or web chat session key.
+ * @returns Versioned thread ID for the checkpointer.
+ */
+function resolveThreadId(channelId: string): string {
+    const turns = threadTurnCounts.get(channelId) ?? 0;
+    if (turns >= MAX_TURNS_PER_EPOCH) {
+        resetConversation(channelId);
+    }
+    const epoch = threadEpochs.get(channelId) ?? 0;
+    threadTurnCounts.set(channelId, (threadTurnCounts.get(channelId) ?? 0) + 1);
+    return epoch === 0 ? channelId : `${channelId}#${epoch}`;
+}
+
+/**
+ * Reset the in-memory conversation history for a channel or thread.
+ * @param channelId - Discord channel ID or web chat session key.
+ */
+export function resetConversation(channelId: string): void {
+    const currentEpoch = threadEpochs.get(channelId) ?? 0;
+    const oldThreadId = currentEpoch === 0 ? channelId : `${channelId}#${currentEpoch}`;
+    // Clean up old checkpoint storage when supported by MemorySaver
+    const storage = (checkpointer as unknown as {
+        storage?: Record<string, unknown>;
+        writes?: Record<string, unknown>;
+    });
+    if (storage.storage && oldThreadId in storage.storage) {
+        delete storage.storage[oldThreadId];
+    }
+    threadEpochs.set(channelId, currentEpoch + 1);
+    threadTurnCounts.set(channelId, 0);
+}
 
 // Get model name from config
 const modelName = getFallback("AGENT_MODEL", "openai/gpt-oss-120b");
@@ -65,6 +107,8 @@ const toolsArray = [
     createKnowledgeRetrievalTool(),
     createDiscussionGetHotTopics(),
     createDiscussionSearchTool(),
+    createDiscussionGetDetailTool(),
+    createDiscussionListBoardsTool(),
 ];
 
 // Define tools for agent capabilities
@@ -118,6 +162,9 @@ export interface ChatContext {
     referMessageId?: string;
     referencedMessageAuthorName?: string;
     referencedMessageContent?: string;
+    threadName?: string;
+    threadTags?: string;
+    attachmentsSummary?: string;
     [key: string]: any;
 }
 
@@ -146,7 +193,7 @@ export async function chatWithAI(
     context: ChatContext,
     textPrompt: string,
 ): Promise<string> {
-    const threadId = context.channelId;
+    const threadId = resolveThreadId(context.channelId);
     const soulContent = await readSoul();
 
     const promptContext: Record<string, string> = {
@@ -160,6 +207,18 @@ export async function chatWithAI(
         referMessageId: context.referMessageId || "(none)",
     };
 
+    if (context.channelName) {
+        promptContext.channelName = context.channelName;
+    }
+    if (context.threadName) {
+        promptContext.threadName = context.threadName;
+    }
+    if (context.threadTags) {
+        promptContext.threadTags = context.threadTags;
+    }
+    if (context.attachmentsSummary) {
+        promptContext.attachmentsSummary = context.attachmentsSummary;
+    }
     if (context.referencedMessageAuthorName && context.referencedMessageContent) {
         promptContext.referencedMessageAuthorName = context.referencedMessageAuthorName;
         promptContext.referencedMessageContent = context.referencedMessageContent;

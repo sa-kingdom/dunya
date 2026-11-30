@@ -65,8 +65,9 @@ export function threadToDiscussion(thread: AnyThreadChannel): {
     const {
         id, name, ownerId: userId, lastMessageId,
         messageCount, memberCount,
-        archiveTimestamp: createdAt,
+        createdTimestamp, archiveTimestamp,
     } = thread;
+    const createdAt = createdTimestamp ?? archiveTimestamp;
 
     return {
         id, name, userId, lastMessageId,

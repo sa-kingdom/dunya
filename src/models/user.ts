@@ -1,9 +1,10 @@
 import {useSequelize} from "../init/sequelize.ts";
 import {DataTypes, Model} from "sequelize";
-import type {GuildMember} from "discord.js";
+import type {GuildMember, User as DiscordUser} from "discord.js";
 import got from "got";
 
 const baseUrlCdn = "https://cdn.discordapp.com";
+const AVATAR_DOWNLOAD_TIMEOUT_MS = 10_000;
 const sequelize = useSequelize();
 
 /**
@@ -66,8 +67,57 @@ async function downloadAvatar(
         console.warn(`Failed to cleanup old avatars for user ${userId}:`, e);
     }
 
-    const buffer = await got(avatarUrl).buffer();
+    const buffer = await got(avatarUrl, {
+        timeout: {request: AVATAR_DOWNLOAD_TIMEOUT_MS},
+        retry: {limit: 1},
+    }).buffer();
     await Bun.write(targetPath, buffer);
+}
+
+/**
+ * Convert a standalone Discord User (e.g. departed guild member or webhook)
+ * into a User table row.
+ * @param user - Discord user object.
+ * @param isForceRefresh - Whether to re-download the avatar.
+ * @returns User record payload.
+ */
+export async function discordUserToUser(
+    user: DiscordUser,
+    isForceRefresh: boolean = false,
+): Promise<{
+    id: string;
+    username: string;
+    displayName: string;
+    avatarHash: string | null;
+}> {
+    const {
+        id: userId,
+        username,
+        globalName,
+        avatar,
+    } = user;
+
+    const displayName = globalName || username;
+    let avatarHash = avatar;
+
+    try {
+        const avatarUrl = toAvatarUrl(userId, avatarHash);
+        if (avatarUrl && avatarHash) {
+            await downloadAvatar(userId, avatarUrl, avatarHash, isForceRefresh);
+        } else {
+            avatarHash = null;
+        }
+    } catch (e) {
+        console.error(e);
+        avatarHash = null;
+    }
+
+    return {
+        id: userId,
+        username,
+        displayName,
+        avatarHash,
+    };
 }
 
 export async function memberToUser(

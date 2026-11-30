@@ -82,6 +82,9 @@ Media.init({
     modelName: "media",
 });
 
+const MEDIA_DOWNLOAD_TIMEOUT_MS = 15_000;
+const MEDIA_MAX_BYTES = 50 * 1024 * 1024;
+
 async function downloadMedia(
     id: string,
     url: string,
@@ -98,8 +101,18 @@ async function downloadMedia(
         const {mkdir} = await import("node:fs/promises");
         await mkdir(targetDir, {recursive: true});
 
-        const buffer = await got(url).buffer();
-        await Bun.write(targetPath, buffer);
+        const response = await got(url, {
+            timeout: {request: MEDIA_DOWNLOAD_TIMEOUT_MS},
+            retry: {limit: 2},
+            responseType: "buffer",
+        });
+        if (response.body.byteLength > MEDIA_MAX_BYTES) {
+            console.warn(
+                `Skipping media ${id}: size ${response.body.byteLength} exceeds limit`,
+            );
+            return;
+        }
+        await Bun.write(targetPath, response.body);
     } catch (e) {
         console.error(`Failed to download media ${id}:`, e);
     }

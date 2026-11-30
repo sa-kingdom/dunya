@@ -196,6 +196,13 @@ router.post("/message", async (request: Request): Promise<Response> => {
             {status: StatusCodes.BAD_REQUEST, headers: {"Content-Type": "application/json"}},
         );
     }
+    const MAX_INPUT_LENGTH = 4000;
+    if (inputContent.length > MAX_INPUT_LENGTH) {
+        return new Response(
+            JSON.stringify({error: `content must not exceed ${MAX_INPUT_LENGTH} characters`}),
+            {status: StatusCodes.BAD_REQUEST, headers: {"Content-Type": "application/json"}},
+        );
+    }
 
     // Extract user profile and session identity from claims
     const userId = String(claims.sub || claims.id || claims.userId || "anonymous");

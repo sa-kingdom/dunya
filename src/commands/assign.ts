@@ -1,6 +1,7 @@
 import {
     SlashCommandBuilder,
     ChatInputCommandInteraction,
+    AutocompleteInteraction,
     ChannelType,
     PermissionsBitField,
     ThreadChannel,
@@ -54,14 +55,49 @@ export const assignCommand = {
             option
                 .setName("to")
                 .setDescription("The name of the board to assign.")
-                .setRequired(true),
+                .setRequired(true)
+                .setAutocomplete(true),
         )
         .addStringOption((option) =>
             option
                 .setName("from")
-                .setDescription("The name of the board to move from. Omit to assign a board to an untagged post.")
-                .setRequired(false),
+                .setDescription("The name of the board to move from. Omit to add a board.")
+                .setRequired(false)
+                .setAutocomplete(true),
         ),
+
+    /**
+     * Autocomplete board names for the `to` and `from` options.
+     * @param interaction - The autocomplete interaction.
+     */
+    async autocomplete(interaction: AutocompleteInteraction): Promise<void> {
+        const channel = interaction.channel;
+        if (
+            !channel ||
+            !channel.isThread() ||
+            !channel.parent ||
+            channel.parent.id !== channelIdForum ||
+            channel.parent.type !== ChannelType.GuildForum
+        ) {
+            await interaction.respond([]);
+            return;
+        }
+
+        const parent = channel.parent as ForumChannel;
+        const focused = interaction.options.getFocused(true);
+        const query = focused.value.trim().toLowerCase();
+
+        const candidates = focused.name === "from" ?
+            parent.availableTags.filter((tag) => channel.appliedTags.includes(tag.id)) :
+            parent.availableTags;
+
+        const choices = candidates
+            .filter((tag) => !query || tag.name.toLowerCase().includes(query))
+            .slice(0, 25)
+            .map((tag) => ({name: tag.name, value: tag.name}));
+
+        await interaction.respond(choices);
+    },
 
     /**
      * Execute the assign command.
@@ -77,7 +113,7 @@ export const assignCommand = {
             channel.parent.type !== ChannelType.GuildForum
         ) {
             await interaction.reply({
-                content: "This command can only be used inside a forum post.",
+                content: "這個指令只能在論壇貼文內使用。",
                 ephemeral: true,
             });
             return;
@@ -96,9 +132,9 @@ export const assignCommand = {
         const to = resolveBoard(toName);
         if ((fromName && !from) || !to) {
             const notFound = fromName && !from ? fromName : toName;
-            const boardList = availableBoards.map((tag) => tag.name).join(", ");
+            const boardList = availableBoards.map((tag) => tag.name).join("、");
             await interaction.reply({
-                content: `Board "${notFound}" not found. Available boards: ${boardList || "(none)"}.`,
+                content: `找不到看板「${notFound}」。可用看板：${boardList || "（無）"}`,
                 ephemeral: true,
             });
             return;
@@ -108,9 +144,9 @@ export const assignCommand = {
             const currentBoards = thread.appliedTags
                 .flatMap((tagId) => availableBoards.filter((tag) => tag.id === tagId))
                 .map((tag) => tag.name)
-                .join(", ");
+                .join("、");
             await interaction.reply({
-                content: `This post is not in board "${fromName}". Current boards: ${currentBoards || "(none)"}.`,
+                content: `這篇貼文目前不在「${fromName}」看板。目前看板：${currentBoards || "（無）"}`,
                 ephemeral: true,
             });
             return;
@@ -118,7 +154,7 @@ export const assignCommand = {
 
         if (from && from.id === to.id) {
             await interaction.reply({
-                content: "The source and target boards are the same.",
+                content: "來源看板與目標看板相同。",
                 ephemeral: true,
             });
             return;
@@ -126,7 +162,7 @@ export const assignCommand = {
 
         if (!await canAssign(interaction, thread)) {
             await interaction.reply({
-                content: "Only the post author or moderators can change the boards of this post.",
+                content: "只有原發文者或管理員可以調整這篇貼文的看板。",
                 ephemeral: true,
             });
             return;
@@ -142,13 +178,13 @@ export const assignCommand = {
             await thread.setAppliedTags(nextTags);
             await interaction.reply(
                 from ?
-                    `This post has been moved from board "${from.name}" to board "${to.name}".` :
-                    `This post has been assigned to board "${to.name}".`,
+                    `已將這篇貼文從「${from.name}」移至「${to.name}」看板。` :
+                    `已將這篇貼文加入「${to.name}」看板。`,
             );
         } catch (error: unknown) {
             console.error("assign command failed:", error);
             await interaction.reply({
-                content: "Failed to assign the board. Please try again later.",
+                content: "看板更新失敗，請稍後再試。",
                 ephemeral: true,
             });
         }
