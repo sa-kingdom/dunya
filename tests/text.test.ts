@@ -1,5 +1,5 @@
 import {describe, expect, it} from "bun:test";
-import {sliceContent} from "../src/utils/text.ts";
+import {extractTextFromMessageContent, sliceContent} from "../src/utils/text.ts";
 
 describe("sliceContent", () => {
     it("returns empty array for empty content or non-positive maxLength", () => {
@@ -36,5 +36,25 @@ describe("sliceContent", () => {
         // Re-opened chunks should preserve the language tag
         const reopened = chunks.slice(1).filter((c) => c.startsWith("```ts\n"));
         expect(reopened.length).toBeGreaterThanOrEqual(1);
+    });
+});
+
+describe("extractTextFromMessageContent", () => {
+    it("returns plain string content directly", () => {
+        expect(extractTextFromMessageContent("嘿 迪火")).toBe("嘿 迪火");
+    });
+
+    it("extracts text blocks and ignores thinking/reasoning blocks", () => {
+        const blocks = [
+            {type: "thinking", thinking: "internal reasoning"},
+            {type: "reasoning", text: "hidden"},
+            {type: "text", text: "嘿 迪火\n怎樣 今天忙完啦"},
+        ];
+        expect(extractTextFromMessageContent(blocks)).toBe("嘿 迪火\n怎樣 今天忙完啦");
+    });
+
+    it("returns empty string for thinking-only or unsupported content", () => {
+        expect(extractTextFromMessageContent([{type: "thinking"}])).toBe("");
+        expect(extractTextFromMessageContent(null)).toBe("");
     });
 });

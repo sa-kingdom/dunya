@@ -136,3 +136,38 @@ export function toPromptWithContext(prompt: string, context: Record<string, stri
         context,
     }) + "\x1e\n\n" + prompt;
 }
+
+/**
+ * Extract user-facing plain text from a LangChain AI message `content` field.
+ * Handles both plain strings and structured multimodal/reasoning content block
+ * arrays (e.g. `[{type: "thinking"}, {type: "text", text: "..."}]`), ignoring
+ * non-text blocks such as `thinking` or `reasoning`.
+ * @param content - Raw message content from a LangChain AIMessage.
+ * @returns Extracted plain text string.
+ */
+export function extractTextFromMessageContent(content: unknown): string {
+    if (typeof content === "string") {
+        return content;
+    }
+    if (!Array.isArray(content)) {
+        return "";
+    }
+
+    const parts: string[] = [];
+    for (const block of content) {
+        if (typeof block === "string") {
+            parts.push(block);
+            continue;
+        }
+        if (!block || typeof block !== "object") {
+            continue;
+        }
+        const record = block as Record<string, unknown>;
+        if (record.type === "text" && typeof record.text === "string") {
+            parts.push(record.text);
+        } else if (!("type" in record) && typeof record.text === "string") {
+            parts.push(record.text);
+        }
+    }
+    return parts.join("");
+}
