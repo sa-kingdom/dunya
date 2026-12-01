@@ -1,4 +1,4 @@
-import {tool} from "@langchain/core/tools";
+import {tool} from "ai";
 import {z} from "zod";
 import Soul from "../../models/soul.ts";
 import {getMust} from "../../config.ts";
@@ -22,24 +22,25 @@ const limitContent = (content: string, limit = 300) => {
 };
 
 export function createSoulReadTool() {
-    return tool(
-        async () => {
+    return tool({
+        description: "Read your current soul (state, identity, and context).",
+        inputSchema: z.object({}),
+        execute: async () => {
             console.info("[tool] soul_read");
             const soulId = getSoulId();
             const soul = await Soul.findByPk(soulId);
             return soul?.content || "Your soul is currently empty.";
         },
-        {
-            name: "soul_read",
-            description: "Read your current soul (state, identity, and context).",
-            schema: z.object({}),
-        },
-    );
+    });
 }
 
 export function createSoulWriteTool() {
-    return tool(
-        async ({content}) => {
+    return tool({
+        description: "Overwrite your entire soul with new content. Note: Max 300 characters.",
+        inputSchema: z.object({
+            content: z.string().describe("The new content for your soul."),
+        }),
+        execute: async ({content}) => {
             console.info("[tool] soul_write");
             const soulId = getSoulId();
             const {content: finalContent, truncated} = limitContent(content);
@@ -53,19 +54,16 @@ export function createSoulWriteTool() {
 
             return `Soul updated successfully.${truncated ? " (Truncated to 300 characters)" : ""}`;
         },
-        {
-            name: "soul_write",
-            description: "Overwrite your entire soul with new content. Note: Max 300 characters.",
-            schema: z.object({
-                content: z.string().describe("The new content for your soul."),
-            }),
-        },
-    );
+    });
 }
 
 export function createSoulAppendTool() {
-    return tool(
-        async ({content}) => {
+    return tool({
+        description: "Append new information to your soul.",
+        inputSchema: z.object({
+            content: z.string().describe("The information to append to your soul."),
+        }),
+        execute: async ({content}) => {
             console.info("[tool] soul_append");
             const soulId = getSoulId();
             const soul = await Soul.findByPk(soulId);
@@ -82,19 +80,16 @@ export function createSoulAppendTool() {
 
             return `Content appended to soul successfully.${truncated ? " (Truncated to 300 characters)" : ""}`;
         },
-        {
-            name: "soul_append",
-            description: "Append new information to your soul.",
-            schema: z.object({
-                content: z.string().describe("The information to append to your soul."),
-            }),
-        },
-    );
+    });
 }
 
 export function createSoulFindTool() {
-    return tool(
-        async ({pattern}) => {
+    return tool({
+        description: "Search for specific patterns in your soul using regex.",
+        inputSchema: z.object({
+            pattern: z.string().describe("The regex pattern to search for."),
+        }),
+        execute: async ({pattern}) => {
             console.info("[tool] soul_find");
             const soulId = getSoulId();
             const soul = await Soul.findByPk(soulId);
@@ -109,19 +104,17 @@ export function createSoulFindTool() {
                 return `Invalid regex pattern: ${(error as Error).message}`;
             }
         },
-        {
-            name: "soul_find",
-            description: "Search for specific patterns in your soul using regex.",
-            schema: z.object({
-                pattern: z.string().describe("The regex pattern to search for."),
-            }),
-        },
-    );
+    });
 }
 
 export function createSoulReplaceTool() {
-    return tool(
-        async ({pattern, replacement}) => {
+    return tool({
+        description: "Replace occurrences of a pattern in your soul.",
+        inputSchema: z.object({
+            pattern: z.string().describe("The regex pattern to find."),
+            replacement: z.string().describe("The string to replace the pattern with."),
+        }),
+        execute: async ({pattern, replacement}) => {
             console.info("[tool] soul_replace");
             const soulId = getSoulId();
             const soul = await Soul.findByPk(soulId);
@@ -143,29 +136,18 @@ export function createSoulReplaceTool() {
                 return `Replacement failed: ${(error as Error).message}`;
             }
         },
-        {
-            name: "soul_replace",
-            description: "Replace occurrences of a pattern in your soul.",
-            schema: z.object({
-                pattern: z.string().describe("The regex pattern to find."),
-                replacement: z.string().describe("The string to replace the pattern with."),
-            }),
-        },
-    );
+    });
 }
 
 export function createSoulClearTool() {
-    return tool(
-        async () => {
+    return tool({
+        description: "Clear your entire soul. Use with extreme caution.",
+        inputSchema: z.object({}),
+        execute: async () => {
             console.info("[tool] soul_clear");
             const soulId = getSoulId();
             await Soul.destroy({where: {id: soulId}, force: true});
             return "Soul cleared successfully.";
         },
-        {
-            name: "soul_clear",
-            description: "Clear your entire soul. Use with extreme caution.",
-            schema: z.object({}),
-        },
-    );
+    });
 }

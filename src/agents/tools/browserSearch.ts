@@ -1,9 +1,5 @@
+import {tool} from "ai";
 import {z} from "zod";
-
-import {
-    tool,
-    StructuredToolInterface,
-} from "@langchain/core/tools";
 
 import {
     tavily,
@@ -14,17 +10,19 @@ import {
  * @param apiKey - The Tavily API key.
  * @returns The configured tool when possible.
  */
-export function createBrowserSearchTool(
-    apiKey?: string,
-): StructuredToolInterface | null {
+export function createBrowserSearchTool(apiKey?: string) {
     if (!apiKey) {
         return null;
     }
 
     const tvly = tavily({apiKey});
 
-    return tool(
-        async ({query}) => {
+    return tool({
+        description: "Search the web for real-time information and news using Tavily.",
+        inputSchema: z.object({
+            query: z.string().describe("The search query"),
+        }),
+        execute: async ({query}) => {
             console.info("[tool] browser_search", {query});
             try {
                 const searchResponse = await tvly.search(query, {
@@ -45,12 +43,5 @@ export function createBrowserSearchTool(
                 return `Search failed: ${error instanceof Error ? error.message : String(error)}`;
             }
         },
-        {
-            name: "browser_search",
-            description: "Search the web for real-time information and news using Tavily.",
-            schema: z.object({
-                query: z.string().describe("The search query"),
-            }),
-        },
-    );
+    });
 }

@@ -1,4 +1,4 @@
-import {DynamicStructuredTool} from "langchain";
+import {tool} from "ai";
 import {z} from "zod";
 import {
     ChannelType,
@@ -11,12 +11,11 @@ import {
 /**
  * Tool for retrieving all servers a bot is a member of.
  */
-export function createDiscordGetGuilds(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discord_get_guilds",
+export function createDiscordGetGuilds() {
+    return tool({
         description: "Get a list of all Discord servers (guilds) the bot is a member of.",
-        schema: z.object({}),
-        func: async () => {
+        inputSchema: z.object({}),
+        execute: async () => {
             console.info("[tool] discord_get_guilds");
             try {
                 const client = useClient();
@@ -35,14 +34,13 @@ export function createDiscordGetGuilds(): DynamicStructuredTool {
 /**
  * Tool for retrieving text channels within a server/guild.
  */
-export function createDiscordGetTextChannels(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discord_get_text_channels",
+export function createDiscordGetTextChannels() {
+    return tool({
         description: "Get all text channels in a specific Discord server (guild) by its ID.",
-        schema: z.object({
+        inputSchema: z.object({
             guildId: z.string().describe("The ID of the Discord server (guild)"),
         }),
-        func: async ({guildId}) => {
+        execute: async ({guildId}) => {
             console.info("[tool] discord_get_text_channels", {guildId});
             try {
                 const client = useClient();
@@ -65,23 +63,23 @@ export function createDiscordGetTextChannels(): DynamicStructuredTool {
 /**
  * Tool for retrieving messages from a discord channel.
  */
-export function createDiscordGetMessages(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discord_get_messages",
+export function createDiscordGetMessages() {
+    return tool({
         description: "Get recent messages from a specific Discord channel.",
-        schema: z.object({
+        inputSchema: z.object({
             channelId: z.string().describe("The ID of the Discord channel"),
             limit: z.number().nullable().default(10).describe("Number of messages to retrieve"),
         }),
-        func: async ({channelId, limit = 10}) => {
-            console.info("[tool] discord_get_messages", {channelId, limit});
+        execute: async ({channelId, limit}) => {
+            const fetchLimit = limit ?? 10;
+            console.info("[tool] discord_get_messages", {channelId, limit: fetchLimit});
             try {
                 const client = useClient();
                 const channel = await client.channels.fetch(channelId);
                 if (!channel || channel.type !== ChannelType.GuildText) {
                     return "Channel not found or is not a text channel.";
                 }
-                const messages = await (channel as TextChannel).messages.fetch({limit});
+                const messages = await (channel as TextChannel).messages.fetch({limit: fetchLimit});
                 return messages
                     .map((m) => `${m.author.tag} (${m.createdAt.toLocaleString()}): ${m.content}`)
                     .join("\n") || "No messages found.";
@@ -98,15 +96,14 @@ export function createDiscordGetMessages(): DynamicStructuredTool {
 /**
  * Tool for sending messages to a discord channel.
  */
-export function createDiscordSendMessages(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discord_send_messages",
+export function createDiscordSendMessages() {
+    return tool({
         description: "Send a message to a specific Discord channel.",
-        schema: z.object({
+        inputSchema: z.object({
             channelId: z.string().describe("The ID of the Discord channel"),
             message: z.string().describe("The message content to send"),
         }),
-        func: async ({channelId, message}) => {
+        execute: async ({channelId, message}) => {
             console.info("[tool] discord_send_messages", {channelId});
             try {
                 const client = useClient();
@@ -129,16 +126,16 @@ export function createDiscordSendMessages(): DynamicStructuredTool {
 /**
  * Tool for searching for messages within a discord channel.
  */
-export function createDiscordChannelSearch(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discord_channel_search",
+export function createDiscordChannelSearch() {
+    return tool({
         description: "Search for messages containing a specific string in a Discord channel (searches recent 100 messages).",
-        schema: z.object({
+        inputSchema: z.object({
             channelId: z.string().describe("The ID of the Discord channel"),
             query: z.string().describe("The text to search for"),
             limit: z.number().nullable().default(10).describe("Max results to return"),
         }),
-        func: async ({channelId, query, limit = 50}) => {
+        execute: async ({channelId, query, limit}) => {
+            const maxResults = limit ?? 50;
             console.info("[tool] discord_channel_search", {channelId, query});
             try {
                 const client = useClient();
@@ -149,7 +146,7 @@ export function createDiscordChannelSearch(): DynamicStructuredTool {
                 const messages = await (channel as TextChannel).messages.fetch({limit: 100});
                 const filtered = messages.filter(
                     (m) => m.content.toLowerCase().includes(query.toLowerCase()),
-                ).first(limit);
+                ).first(maxResults);
                 return filtered
                     .map((m) => `${m.author.tag} (${m.createdAt.toLocaleString()}): ${m.content}`)
                     .join("\n") || `No messages matching "${query}" found in the last 100 messages.`;

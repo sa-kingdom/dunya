@@ -1,9 +1,5 @@
+import {tool} from "ai";
 import {z} from "zod";
-
-import {
-    tool,
-} from "@langchain/core/tools";
-import type {StructuredToolInterface} from "@langchain/core/tools";
 
 const LOCAL_TIME_ZONE = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 const DEFAULT_LOCALE = "zh-TW";
@@ -43,12 +39,24 @@ function resolveTimeZone(maybeZone?: string | null): string {
  * Factory that creates the current time tool definition.
  * @returns The configured time tool.
  */
-export function createCurrentTimeTool(): StructuredToolInterface {
-    return tool(
-        async ({
-            locale,
-            timeZone,
-        }) => {
+export function createCurrentTimeTool() {
+    return tool({
+        description:
+            "Retrieves the current date and time. Use before " +
+            "referencing schedules, deadlines, or timestamps.",
+        inputSchema: z.object({
+            locale: z
+                .string()
+                .nullable()
+                .default("zh-TW")
+                .describe("BCP-47 locale tag, e.g. zh-TW or en-US."),
+            timeZone: z
+                .string()
+                .nullable()
+                .default("Asia/Taipei")
+                .describe("IANA timezone, e.g. Asia/Taipei."),
+        }),
+        execute: async ({locale, timeZone}) => {
             console.info("[tool] current_time");
             const now = new Date();
             const resolvedLocale = resolveLocale(locale);
@@ -67,23 +75,5 @@ export function createCurrentTimeTool(): StructuredToolInterface {
                 timeZone: resolvedZone,
             });
         },
-        {
-            name: "current_time",
-            description:
-          "Retrieves the current date and time. Use before " +
-          "referencing schedules, deadlines, or timestamps.",
-            schema: z.object({
-                locale: z
-                    .string()
-                    .nullable()
-                    .default("zh-TW")
-                    .describe("BCP-47 locale tag, e.g. zh-TW or en-US."),
-                timeZone: z
-                    .string()
-                    .nullable()
-                    .default("Asia/Taipei")
-                    .describe("IANA timezone, e.g. Asia/Taipei."),
-            }),
-        },
-    );
+    });
 }

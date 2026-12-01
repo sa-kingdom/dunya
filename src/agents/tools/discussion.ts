@@ -1,4 +1,4 @@
-import {DynamicStructuredTool} from "langchain";
+import {tool} from "ai";
 import {Op} from "sequelize";
 import {z} from "zod";
 import {useSequelize} from "../../init/sequelize.ts";
@@ -57,22 +57,21 @@ async function findRecentActivity(since: Date, limit: number): Promise<{
 /**
  * Tool for listing hot forum discussions ranked by recent activity.
  */
-export function createDiscussionGetHotTopics(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discussion_get_hot_topics",
+export function createDiscussionGetHotTopics() {
+    return tool({
         description:
             "Get the currently hot forum discussions (threads) from the " +
             "synced forum database, ranked by the number of recent posts. " +
             "Use this when the user asks about trending or hot forum topics " +
             "(e.g. \"近期社群上有哪些熱門話題？\"), instead of browsing Discord " +
             "channels or searching the web.",
-        schema: z.object({
+        inputSchema: z.object({
             days: z.number().nullable().default(7)
                 .describe("Lookback window in days for counting activity"),
             limit: z.number().nullable().default(10)
                 .describe("Maximum number of topics to return"),
         }),
-        func: async ({days, limit}) => {
+        execute: async ({days, limit}) => {
             const windowDays = Math.max(days ?? 7, 1);
             const maxItems = Math.min(Math.max(limit ?? 10, 1), 20);
             console.info("[tool] discussion_get_hot_topics", {
@@ -171,15 +170,14 @@ function buildSnippet(content: string): string {
 /**
  * Tool for full-text search over synced forum posts and thread titles.
  */
-export function createDiscussionSearchTool(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discussion_search",
+export function createDiscussionSearchTool() {
+    return tool({
         description:
             "Full-text search over the synced forum database for posts " +
             "(message content) and discussion thread titles. Use this when " +
             "the user wants to find past discussions or messages containing " +
             "specific keywords, instead of browsing Discord channels.",
-        schema: z.object({
+        inputSchema: z.object({
             query: z.string()
                 .describe("Keywords to search for in posts and thread titles"),
             discussionId: z.string().nullable().default(null)
@@ -187,7 +185,7 @@ export function createDiscussionSearchTool(): DynamicStructuredTool {
             limit: z.number().nullable().default(5)
                 .describe("Maximum number of results to return"),
         }),
-        func: async ({query, discussionId, limit}) => {
+        execute: async ({query, discussionId, limit}) => {
             const keywords = query.trim();
             if (!keywords) {
                 return "Search query is empty.";
@@ -313,20 +311,19 @@ export async function formatDiscussionDetail(
 /**
  * Tool for reading the full content and replies of a specific synced forum discussion.
  */
-export function createDiscussionGetDetailTool(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discussion_get_detail",
+export function createDiscussionGetDetailTool() {
+    return tool({
         description:
             "Read a specific synced forum discussion's metadata and posts " +
             "by thread ID from the database. Use this when the user asks to " +
             "summarize, explain, or look up details inside a specific forum post.",
-        schema: z.object({
+        inputSchema: z.object({
             discussionId: z.string()
                 .describe("The Discord thread ID of the forum discussion"),
             limit: z.number().nullable().default(30)
                 .describe("Maximum number of posts to retrieve (1-60)"),
         }),
-        func: async ({discussionId, limit}) => {
+        execute: async ({discussionId, limit}) => {
             const id = discussionId.trim();
             if (!id) {
                 return "Discussion ID is required.";
@@ -351,20 +348,19 @@ export function createDiscussionGetDetailTool(): DynamicStructuredTool {
 /**
  * Tool for listing forum boards (tags) and optionally browsing recent discussions in a board.
  */
-export function createDiscussionListBoardsTool(): DynamicStructuredTool {
-    return new DynamicStructuredTool({
-        name: "discussion_list_boards",
+export function createDiscussionListBoardsTool() {
+    return tool({
         description:
             "List available forum boards (tags) and discussion counts from the " +
             "synced forum database, or list recent discussions inside a specific board. " +
             "Use this when the user asks what boards exist or what posts are in a board.",
-        schema: z.object({
+        inputSchema: z.object({
             boardName: z.string().nullable().default(null)
                 .describe("Optional board name to filter discussions by"),
             limit: z.number().nullable().default(10)
                 .describe("Maximum number of discussions to list when boardName is given"),
         }),
-        func: async ({boardName, limit}) => {
+        execute: async ({boardName, limit}) => {
             const maxItems = Math.min(Math.max(limit ?? 10, 1), 20);
             console.info("[tool] discussion_list_boards", {boardName, limit: maxItems});
             try {
