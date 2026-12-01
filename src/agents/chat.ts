@@ -188,6 +188,7 @@ async function prepareChatTurn(
     activeAgent: typeof agent;
     history: ModelMessage[];
     userMessage: ModelMessage;
+    storedUserMessage: ModelMessage;
 }> {
     const history = conversationStore.prepareTurn(context.channelId);
     const soulContent = await readSoul();
@@ -228,12 +229,13 @@ async function prepareChatTurn(
 
     const promptWithContext = toPromptWithContext(textPrompt, promptContext);
     const userMessage: ModelMessage = {role: "user", content: promptWithContext};
+    const storedUserMessage: ModelMessage = {role: "user", content: textPrompt};
 
     // Select the agent instance by channel type: the anonymous web chat
     // runs the restricted instance without Discord and persona tools.
     const activeAgent = context.channelType === "chat" ? webChatAgent : agent;
 
-    return {activeAgent, history, userMessage};
+    return {activeAgent, history, userMessage, storedUserMessage};
 }
 
 /**
@@ -246,7 +248,12 @@ export async function chatWithAI(
     context: ChatContext,
     textPrompt: string,
 ): Promise<string> {
-    const {activeAgent, history, userMessage} = await prepareChatTurn(context, textPrompt);
+    const {
+        activeAgent,
+        history,
+        userMessage,
+        storedUserMessage,
+    } = await prepareChatTurn(context, textPrompt);
 
     const streamResult = await activeAgent.stream({
         messages: [...history, userMessage],
@@ -257,7 +264,7 @@ export async function chatWithAI(
     ]);
 
     conversationStore.commitTurn(context.channelId, [
-        userMessage,
+        storedUserMessage,
         ...response.messages,
     ]);
 
@@ -278,7 +285,12 @@ export async function* chatWithAIStream(
     context: ChatContext,
     textPrompt: string,
 ): AsyncGenerator<string, string, void> {
-    const {activeAgent, history, userMessage} = await prepareChatTurn(context, textPrompt);
+    const {
+        activeAgent,
+        history,
+        userMessage,
+        storedUserMessage,
+    } = await prepareChatTurn(context, textPrompt);
 
     const streamResult = await activeAgent.stream({
         messages: [...history, userMessage],
@@ -294,7 +306,7 @@ export async function* chatWithAIStream(
 
     const response = await streamResult.response;
     conversationStore.commitTurn(context.channelId, [
-        userMessage,
+        storedUserMessage,
         ...response.messages,
     ]);
 
