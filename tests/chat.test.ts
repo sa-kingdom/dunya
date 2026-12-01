@@ -137,19 +137,63 @@ describe("ConversationStore", () => {
         expect(store.getHistory("c1", 2500)).toHaveLength(0);
     });
 
-    it("resets channel history automatically after maxTurnsPerEpoch turns", () => {
-        const store = new ConversationStore({maxChannels: 10, ttlMs: 60_000, maxTurnsPerEpoch: 2});
+    it("trims oldest turn batches smoothly via sliding window without cliff resets", () => {
+        const store = new ConversationStore({
+            maxChannels: 10,
+            ttlMs: 60_000,
+            maxTurns: 2,
+            maxMessages: 6,
+        });
 
         expect(store.prepareTurn("c1", 1000)).toEqual([]);
-        store.commitMessages("c1", [{role: "user", content: "turn 1"}], 1000);
-
-        expect(store.prepareTurn("c1", 1001)).toHaveLength(1);
-        store.commitMessages("c1", [
+        store.commitTurn("c1", [
             {role: "user", content: "turn 1"},
+            {role: "assistant", content: "reply 1"},
+        ], 1000);
+
+        expect(store.prepareTurn("c1", 1001)).toHaveLength(2);
+        store.commitTurn("c1", [
             {role: "user", content: "turn 2"},
+            {role: "assistant", content: "reply 2"},
         ], 1001);
 
-        // 3rd turn exceeds maxTurnsPerEpoch=2 and starts fresh
-        expect(store.prepareTurn("c1", 1002)).toEqual([]);
+        // 3rd turn drops turn 1 smoothly while preserving turn 2 and turn 3 intact
+        store.prepareTurn("c1", 1002);
+        store.commitTurn("c1", [
+            {role: "user", content: "turn 3"},
+            {role: "assistant", content: "reply 3"},
+        ], 1002);
+
+        const history = store.getHistory("c1", 1003);
+        expect(history).toEqual([
+            {role: "user", content: "turn 2"},
+            {role: "assistant", content: "reply 2"},
+            {role: "user", content: "turn 3"},
+            {role: "assistant", content: "reply 3"},
+        ]);
+    });
+
+    it("never splits a turn batch when enforcing maxMessages", () => {
+        const store = new ConversationStore({
+            maxChannels: 10,
+            ttlMs: 60_000,
+            maxTurns: 10,
+            maxMessages: 4,
+        });
+
+        store.commitTurn("c1", [
+            {role: "user", content: "q1"},
+            {role: "assistant", content: "a1"},
+        ], 1000);
+        store.commitTurn("c1", [
+            {role: "user", content: "q2"},
+            {role: "assistant", content: "tool-step"},
+            {role: "assistant", content: "a2"},
+        ], 1001);
+
+        // Total 5 > maxMessages 4 -> drops batch 1 cleanly, keeping batch 2 intact starting with user
+        const history = store.getHistory("c1", 1002);
+        expect(history).toHaveLength(3);
+        expect(history[0]).toEqual({role: "user", content: "q2"});
     });
 });
