@@ -2,7 +2,7 @@ import {Events, ChannelType, Message, GuildMember, type AnyThreadChannel} from "
 import {useClient} from "../init/discord.ts";
 import {chatWithAI, type ChatContext} from "../agents/chat.ts";
 import {getMust} from "../config.ts";
-import {sliceContent} from "../utils/text.ts";
+import {buildMessageChunks} from "../utils/text.ts";
 import Discussion, {threadToDiscussion, threadToTags} from "../models/discussion.ts";
 import Media from "../models/media.ts";
 import Post, {messageToPost} from "../models/post.ts";
@@ -227,22 +227,39 @@ async function replyMessage(message: Message): Promise<void> {
                 () => chatWithAI(context, effectivePrompt),
             );
 
-            // Slice into snippets safe for Discord's 2000-char limit
-            const snippets = sliceContent(responseText, 1900);
-            if (snippets.length > 0) {
-                const firstSnippet = snippets.shift();
-                await message.reply(firstSnippet || "我剛剛走神了一下，你再問我一次看看");
-            } else {
-                await message.reply("我剛剛走神了一下，你再問我一次看看");
-            }
-            for (const snippet of snippets) {
+            // Split content into chunks respecting Discord's message length limit
+            const contentSlices = buildMessageChunks(responseText, 1900, Infinity);
+            const firstSlice = contentSlices.shift() ?? "我剛剛走神了一下，你再問我一次看看";
+
+            try {
+                await message.reply({
+                    content: firstSlice,
+                    allowedMentions: {repliedUser: false},
+                });
+            } catch (replyError) {
+                console.warn("[Discord] reply() failed, falling back to channel.send():", replyError);
                 if ("send" in message.channel) {
-                    await message.channel.send(snippet);
+                    await message.channel.send(firstSlice);
+                }
+            }
+
+            if ("send" in message.channel) {
+                for (const slice of contentSlices) {
+                    await message.channel.send(slice);
                 }
             }
         } catch (error) {
             console.error("Agent error:", error);
-            await message.reply("這邊剛剛卡住了，你等一下再問我一次");
+            try {
+                await message.reply({
+                    content: "這邊剛剛卡住了，你等一下再問我一次",
+                    allowedMentions: {repliedUser: false},
+                });
+            } catch {
+                if ("send" in message.channel) {
+                    await message.channel.send("這邊剛剛卡住了，你等一下再問我一次").catch(() => {});
+                }
+            }
         }
     });
 }

@@ -6,7 +6,7 @@ import {
 import {getMust} from "../config.ts";
 import {chatWithAI} from "../agents/chat.ts";
 import {formatDiscussionDetail} from "../agents/tools/discussion.ts";
-import {sliceContent} from "../utils/text.ts";
+import {buildMessageChunks} from "../utils/text.ts";
 
 const channelIdForum = getMust("DISCORD_CHANNEL_ID_FORUM");
 
@@ -72,7 +72,7 @@ export const summarizeCommand = {
                 prompt,
             );
 
-            const snippets = sliceContent(responseText, 1900);
+            const snippets = buildMessageChunks(responseText, 1900, Infinity);
             if (snippets.length === 0) {
                 await interaction.editReply("我剛剛沒整理出來，你等一下再試一次看看。");
                 return;

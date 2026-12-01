@@ -1,5 +1,5 @@
 import {describe, expect, it} from "bun:test";
-import {extractTextFromMessageContent, sliceContent} from "../src/utils/text.ts";
+import {buildMessageChunks, parseMarkdown, sliceContent} from "../src/utils/text.ts";
 
 describe("sliceContent", () => {
     it("returns empty array for empty content or non-positive maxLength", () => {
@@ -39,22 +39,46 @@ describe("sliceContent", () => {
     });
 });
 
-describe("extractTextFromMessageContent", () => {
-    it("returns plain string content directly", () => {
-        expect(extractTextFromMessageContent("嘿 迪火")).toBe("嘿 迪火");
+describe("parseMarkdown and buildMessageChunks", () => {
+    it("parses alternating text and fenced code block segments", () => {
+        const md = "第一段\n```ts\nconst a = 1;\n```\n第二段";
+        const segments = parseMarkdown(md);
+        expect(segments).toEqual([
+            {type: "text", content: "第一段"},
+            {type: "code", content: "```ts\nconst a = 1;\n```"},
+            {type: "text", content: "第二段"},
+        ]);
     });
 
-    it("extracts text blocks and ignores thinking/reasoning blocks", () => {
-        const blocks = [
-            {type: "thinking", thinking: "internal reasoning"},
-            {type: "reasoning", text: "hidden"},
-            {type: "text", text: "嘿 迪火\n怎樣 今天忙完啦"},
-        ];
-        expect(extractTextFromMessageContent(blocks)).toBe("嘿 迪火\n怎樣 今天忙完啦");
+    it("splits short responses by double newlines while keeping code blocks intact", () => {
+        const md = "先說結論\n\n這段程式這樣改就好\n\n```ts\nconst a = 1;\n\nconst b = 2;\n```";
+        const chunks = buildMessageChunks(md, 1900, Infinity);
+        expect(chunks).toEqual([
+            "先說結論",
+            "這段程式這樣改就好",
+            "```ts\nconst a = 1;\n\nconst b = 2;\n```",
+        ]);
     });
 
-    it("returns empty string for thinking-only or unsupported content", () => {
-        expect(extractTextFromMessageContent([{type: "thinking"}])).toBe("");
-        expect(extractTextFromMessageContent(null)).toBe("");
+    it("groups paragraphs and slices oversized code blocks when exceeding maxLength", () => {
+        const codeLines = Array.from({length: 12}, (_, i) => `const value_${i} = ${i};`).join("\n");
+        const md = `開頭說明\n\n\`\`\`ts\n${codeLines}\n\`\`\`\n\n結尾補充`;
+        const chunks = buildMessageChunks(md, 90, Infinity);
+
+        expect(chunks.length).toBeGreaterThan(2);
+        for (const chunk of chunks) {
+            expect(chunk.length).toBeLessThanOrEqual(90);
+            const fenceCount = (chunk.match(/```/g) || []).length;
+            expect(fenceCount % 2).toBe(0);
+        }
+    });
+
+    it("distributes chunks evenly when exceeding a finite limit", () => {
+        const md = "p1\n\np2\n\np3\n\np4\n\np5";
+        const chunks = buildMessageChunks(md, 1900, 2);
+        expect(chunks).toEqual([
+            "p1\n\np2\n\np3",
+            "p4\n\np5",
+        ]);
     });
 });
