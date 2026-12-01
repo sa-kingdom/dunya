@@ -13,6 +13,7 @@ import {toPromptWithContext} from "../utils/text.ts";
 import Soul from "../models/soul.ts";
 import {
     buildToolSet,
+    ConversationStore,
     filterWebTools,
     stripReasoningContentFromMessages,
     webExcludedTools,
@@ -20,6 +21,7 @@ import {
 
 export {
     buildToolSet,
+    ConversationStore,
     filterWebTools,
     stripReasoningContentFromMessages,
     webExcludedTools,
@@ -52,18 +54,20 @@ import {
 // Define the system prompt with a clear and authoritative persona for the agent
 const systemPrompt = readFileSync("settings.txt", "utf-8").trim();
 
-// Track per-channel in-memory conversation history and turn counts
-const MAX_TURNS_PER_EPOCH = 30;
-const threadMessages = new Map<string, ModelMessage[]>();
-const threadTurnCounts = new Map<string, number>();
+// Track per-channel in-memory conversation history with TTL and LRU eviction
+const EMPTY_RESPONSE_FALLBACK = "我剛剛走神了一下，你再說一次看看";
+const conversationStore = new ConversationStore({
+    maxChannels: Number(get("AGENT_MAX_CHANNELS")) || 500,
+    ttlMs: Number(get("AGENT_CONVERSATION_TTL_MS")) || 2 * 60 * 60 * 1000,
+    maxTurnsPerEpoch: 30,
+});
 
 /**
  * Reset the in-memory conversation history for a channel or thread.
  * @param channelId - Discord channel ID or web chat session key.
  */
 export function resetConversation(channelId: string): void {
-    threadMessages.delete(channelId);
-    threadTurnCounts.set(channelId, 0);
+    conversationStore.reset(channelId);
 }
 
 /**
@@ -72,7 +76,7 @@ export function resetConversation(channelId: string): void {
  * @returns Stored message array for the channel.
  */
 export function getConversationHistory(channelId: string): ModelMessage[] {
-    return threadMessages.get(channelId) ?? [];
+    return conversationStore.getHistory(channelId);
 }
 
 // Get model and provider settings from config
@@ -168,21 +172,21 @@ async function readSoul(): Promise<string> {
 }
 
 /**
- * Unified interface to chat with the AI persona.
+ * Build prompt context, select the appropriate agent instance, and snapshot
+ * conversation history for a single chat turn.
  * @param context - The channel and user context.
  * @param textPrompt - The user prompt text.
- * @returns The AI generated response text.
+ * @returns Prepared agent, user message, and prior history.
  */
-export async function chatWithAI(
+async function prepareChatTurn(
     context: ChatContext,
     textPrompt: string,
-): Promise<string> {
-    const turns = threadTurnCounts.get(context.channelId) ?? 0;
-    if (turns >= MAX_TURNS_PER_EPOCH) {
-        resetConversation(context.channelId);
-    }
-    threadTurnCounts.set(context.channelId, (threadTurnCounts.get(context.channelId) ?? 0) + 1);
-
+): Promise<{
+    activeAgent: typeof agent;
+    history: ModelMessage[];
+    userMessage: ModelMessage;
+}> {
+    const history = conversationStore.prepareTurn(context.channelId);
     const soulContent = await readSoul();
 
     const promptContext: Record<string, string> = {
@@ -215,11 +219,25 @@ export async function chatWithAI(
 
     const promptWithContext = toPromptWithContext(textPrompt, promptContext);
     const userMessage: ModelMessage = {role: "user", content: promptWithContext};
-    const history = threadMessages.get(context.channelId) ?? [];
 
     // Select the agent instance by channel type: the anonymous web chat
     // runs the restricted instance without Discord and persona tools.
     const activeAgent = context.channelType === "chat" ? webChatAgent : agent;
+
+    return {activeAgent, history, userMessage};
+}
+
+/**
+ * Unified interface to chat with the AI persona.
+ * @param context - The channel and user context.
+ * @param textPrompt - The user prompt text.
+ * @returns The AI generated response text.
+ */
+export async function chatWithAI(
+    context: ChatContext,
+    textPrompt: string,
+): Promise<string> {
+    const {activeAgent, history, userMessage} = await prepareChatTurn(context, textPrompt);
 
     const streamResult = await activeAgent.stream({
         messages: [...history, userMessage],
@@ -229,12 +247,50 @@ export async function chatWithAI(
         streamResult.response,
     ]);
 
-    threadMessages.set(context.channelId, [
+    conversationStore.commitMessages(context.channelId, [
         ...history,
         userMessage,
         ...response.messages,
     ]);
 
     const responseText = rawText.trim();
-    return responseText || "抱歉，我暫時無法回應你的訊息。";
+    return responseText || EMPTY_RESPONSE_FALLBACK;
+}
+
+/**
+ * Streaming interface to chat with the AI persona.
+ * Yields incremental text deltas as they arrive and commits conversation
+ * history once the stream completes cleanly.
+ * @param context - The channel and user context.
+ * @param textPrompt - The user prompt text.
+ * @yields Incremental text delta strings.
+ * @returns Final trimmed response text.
+ */
+export async function* chatWithAIStream(
+    context: ChatContext,
+    textPrompt: string,
+): AsyncGenerator<string, string, void> {
+    const {activeAgent, history, userMessage} = await prepareChatTurn(context, textPrompt);
+
+    const streamResult = await activeAgent.stream({
+        messages: [...history, userMessage],
+    });
+
+    let accumulated = "";
+    for await (const delta of streamResult.textStream) {
+        if (delta) {
+            accumulated += delta;
+            yield delta;
+        }
+    }
+
+    const response = await streamResult.response;
+    conversationStore.commitMessages(context.channelId, [
+        ...history,
+        userMessage,
+        ...response.messages,
+    ]);
+
+    const finalText = accumulated.trim();
+    return finalText || EMPTY_RESPONSE_FALLBACK;
 }

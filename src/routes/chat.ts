@@ -13,6 +13,7 @@ import {
 import {getMust} from "../config.ts";
 import {
     chatWithAI,
+    chatWithAIStream,
     type ChatContext,
 } from "../agents/chat.ts";
 
@@ -138,11 +139,21 @@ interface ChatMessageRequestPayload {
     locale?: string;
 }
 
+interface AuthorizedChatRequest {
+    sessionId: string;
+    inputContent: string;
+    chatContext: ChatContext;
+}
+
 /**
- * POST /chat/message
- * Verify HS256 Bearer token and process chat message without frontend signing.
+ * Parse, authenticate (HS256 Bearer JWT), validate, and rate-limit an incoming
+ * web chat request. Returns either the parsed context or an HTTP error Response.
+ * @param request - Incoming HTTP request.
+ * @returns Authorized chat context or error Response.
  */
-router.post("/message", async (request: Request): Promise<Response> => {
+async function authorizeChatRequest(
+    request: Request,
+): Promise<AuthorizedChatRequest | Response> {
     let payload: ChatMessageRequestPayload;
     try {
         payload = await request.json() as ChatMessageRequestPayload;
@@ -247,12 +258,25 @@ router.post("/message", async (request: Request): Promise<Response> => {
         return tooManyRequests();
     }
 
+    return {sessionId, inputContent, chatContext};
+}
+
+/**
+ * POST /chat/message
+ * Verify HS256 Bearer token and process chat message without frontend signing.
+ */
+router.post("/message", async (request: Request): Promise<Response> => {
+    const auth = await authorizeChatRequest(request);
+    if (auth instanceof Response) {
+        return auth;
+    }
+
     try {
-        const outputContent = await chatWithAI(chatContext, inputContent);
+        const outputContent = await chatWithAI(auth.chatContext, auth.inputContent);
 
         return new Response(
             JSON.stringify({
-                sessionId,
+                sessionId: auth.sessionId,
                 content: outputContent,
             }),
             {
@@ -268,6 +292,51 @@ router.post("/message", async (request: Request): Promise<Response> => {
             {status: StatusCodes.INTERNAL_SERVER_ERROR, headers: {"Content-Type": "application/json"}},
         );
     }
+});
+
+/**
+ * POST /chat/stream
+ * Server-Sent Events streaming endpoint emitting `delta` chunks and a final `done` event.
+ */
+router.post("/stream", async (request: Request): Promise<Response> => {
+    const auth = await authorizeChatRequest(request);
+    if (auth instanceof Response) {
+        return auth;
+    }
+
+    const encoder = new TextEncoder();
+    const formatEvent = (event: string, data: unknown): Uint8Array =>
+        encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+
+    const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+            try {
+                const generator = chatWithAIStream(auth.chatContext, auth.inputContent);
+                let next = await generator.next();
+                while (!next.done) {
+                    controller.enqueue(formatEvent("delta", {text: next.value}));
+                    next = await generator.next();
+                }
+                controller.enqueue(formatEvent("done", {
+                    sessionId: auth.sessionId,
+                    content: next.value,
+                }));
+            } catch (error) {
+                console.error("Failed to stream AI response:", error);
+                controller.enqueue(formatEvent("error", {error: "Internal Server Error"}));
+            } finally {
+                controller.close();
+            }
+        },
+    });
+
+    return new Response(stream, {
+        headers: {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache, no-transform",
+            "Connection": "keep-alive",
+        },
+    });
 });
 
 // Export asuna register

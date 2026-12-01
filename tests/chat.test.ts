@@ -3,6 +3,7 @@ import {tool} from "ai";
 import {z} from "zod";
 import {
     buildToolSet,
+    ConversationStore,
     filterWebTools,
     stripReasoningContentFromMessages,
     webExcludedTools,
@@ -100,5 +101,55 @@ describe("Vercel AI SDK migrated tools", () => {
             {toolCallId: "test_2", messages: []},
         );
         expect(String(output)).toContain("391");
+    });
+});
+
+describe("ConversationStore", () => {
+    it("evicts least-recently-used channels when exceeding maxChannels", () => {
+        const store = new ConversationStore({maxChannels: 2, ttlMs: 60_000, maxTurnsPerEpoch: 5});
+
+        store.prepareTurn("c1", 1000);
+        store.commitMessages("c1", [{role: "user", content: "hi 1"}], 1000);
+
+        store.prepareTurn("c2", 1001);
+        store.commitMessages("c2", [{role: "user", content: "hi 2"}], 1001);
+
+        // Touch c1 so c2 becomes the least-recently-used channel
+        store.prepareTurn("c1", 1002);
+
+        // Adding c3 should evict c2 while preserving c1 and c3
+        store.prepareTurn("c3", 1003);
+        store.commitMessages("c3", [{role: "user", content: "hi 3"}], 1003);
+
+        expect(store.size).toBe(2);
+        expect(store.getHistory("c1", 1004)).toHaveLength(1);
+        expect(store.getHistory("c2", 1004)).toHaveLength(0);
+        expect(store.getHistory("c3", 1004)).toHaveLength(1);
+    });
+
+    it("expires stale channels past ttlMs", () => {
+        const store = new ConversationStore({maxChannels: 10, ttlMs: 1000, maxTurnsPerEpoch: 5});
+
+        store.prepareTurn("c1", 1000);
+        store.commitMessages("c1", [{role: "user", content: "old"}], 1000);
+
+        expect(store.getHistory("c1", 1500)).toHaveLength(1);
+        expect(store.getHistory("c1", 2500)).toHaveLength(0);
+    });
+
+    it("resets channel history automatically after maxTurnsPerEpoch turns", () => {
+        const store = new ConversationStore({maxChannels: 10, ttlMs: 60_000, maxTurnsPerEpoch: 2});
+
+        expect(store.prepareTurn("c1", 1000)).toEqual([]);
+        store.commitMessages("c1", [{role: "user", content: "turn 1"}], 1000);
+
+        expect(store.prepareTurn("c1", 1001)).toHaveLength(1);
+        store.commitMessages("c1", [
+            {role: "user", content: "turn 1"},
+            {role: "user", content: "turn 2"},
+        ], 1001);
+
+        // 3rd turn exceeds maxTurnsPerEpoch=2 and starts fresh
+        expect(store.prepareTurn("c1", 1002)).toEqual([]);
     });
 });

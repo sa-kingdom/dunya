@@ -137,37 +137,230 @@ export function toPromptWithContext(prompt: string, context: Record<string, stri
     }) + "\x1e\n\n" + prompt;
 }
 
+export interface MarkdownSegment {
+    type: "text" | "code";
+    content: string;
+}
+
 /**
- * Extract user-facing plain text from a LangChain AI message `content` field.
- * Handles both plain strings and structured multimodal/reasoning content block
- * arrays (e.g. `[{type: "thinking"}, {type: "text", text: "..."}]`), ignoring
- * non-text blocks such as `thinking` or `reasoning`.
- * @param content - Raw message content from a LangChain AIMessage.
- * @returns Extracted plain text string.
+ * Parse markdown content into alternating text and fenced code block segments.
+ * @param content - The raw markdown content.
+ * @returns Array of parsed segments.
  */
-export function extractTextFromMessageContent(content: unknown): string {
-    if (typeof content === "string") {
-        return content;
-    }
-    if (!Array.isArray(content)) {
-        return "";
+export function parseMarkdown(content: string): MarkdownSegment[] {
+    const segments: MarkdownSegment[] = [];
+    const lines = content.split("\n");
+    let currentLines: string[] = [];
+    let inCodeBlock = false;
+    let codeBlockTicks = "";
+
+    for (const line of lines) {
+        if (!inCodeBlock) {
+            const match = line.match(/^(\s*)(`{3,})([^`]*)$/);
+            if (match) {
+                if (currentLines.length > 0) {
+                    segments.push({type: "text", content: currentLines.join("\n")});
+                    currentLines = [];
+                }
+                inCodeBlock = true;
+                codeBlockTicks = match[2] ?? "";
+                currentLines.push(line);
+            } else {
+                currentLines.push(line);
+            }
+        } else {
+            const match = line.match(/^(\s*)(`{3,})\s*$/);
+            if (match && (match[2] ?? "").length >= codeBlockTicks.length) {
+                currentLines.push(line);
+                segments.push({type: "code", content: currentLines.join("\n")});
+                currentLines = [];
+                inCodeBlock = false;
+                codeBlockTicks = "";
+            } else {
+                currentLines.push(line);
+            }
+        }
     }
 
-    const parts: string[] = [];
-    for (const block of content) {
-        if (typeof block === "string") {
-            parts.push(block);
+    if (currentLines.length > 0) {
+        segments.push({
+            type: inCodeBlock ? "code" : "text",
+            content: currentLines.join("\n"),
+        });
+    }
+
+    return segments;
+}
+
+/**
+ * Slice a single fenced code block into smaller chunks line-by-line while
+ * preserving its opening and closing fences.
+ * @param codeBlock - The fenced code block content.
+ * @param maxLength - Maximum character length allowed per chunk.
+ * @returns Array of sliced code block chunks.
+ */
+function sliceCodeBlock(codeBlock: string, maxLength: number): string[] {
+    const lines = codeBlock.split("\n");
+    if (lines.length <= 2) {
+        return sliceContent(codeBlock, maxLength);
+    }
+
+    const opening = lines[0] ?? "```";
+    const closing = lines[lines.length - 1] ?? "```";
+    const wrapLen = opening.length + 1 + closing.length + 1;
+
+    if (wrapLen >= maxLength) {
+        return sliceContent(codeBlock, maxLength);
+    }
+
+    const innerMaxLength = maxLength - wrapLen;
+    const bodyLines = lines.slice(1, -1);
+    const chunks: string[] = [];
+    let currentBody: string[] = [];
+    let currentBodyLen = 0;
+
+    const flushBody = () => {
+        if (currentBody.length === 0) return;
+        chunks.push(`${opening}\n${currentBody.join("\n")}\n${closing}`);
+        currentBody = [];
+        currentBodyLen = 0;
+    };
+
+    for (const line of bodyLines) {
+        if (line.length > innerMaxLength) {
+            flushBody();
+            for (let i = 0; i < line.length; i += innerMaxLength) {
+                const part = line.slice(i, i + innerMaxLength);
+                chunks.push(`${opening}\n${part}\n${closing}`);
+            }
             continue;
         }
-        if (!block || typeof block !== "object") {
+
+        const delimiterLen = currentBody.length > 0 ? 1 : 0;
+        if (currentBodyLen + delimiterLen + line.length > innerMaxLength) {
+            flushBody();
+        }
+
+        currentBody.push(line);
+        currentBodyLen += (currentBody.length > 1 ? 1 : 0) + line.length;
+    }
+
+    flushBody();
+    return chunks;
+}
+
+/**
+ * Group markdown atoms into chunks such that each chunk is at most `maxLength`.
+ * @param atoms - Parsed text paragraphs and code block atoms.
+ * @param maxLength - Maximum character length per chunk.
+ * @returns Array of grouped message chunks.
+ */
+function groupAtoms(atoms: MarkdownSegment[], maxLength: number): string[] {
+    const chunks: string[] = [];
+    let currentChunk: MarkdownSegment[] = [];
+    let currentLen = 0;
+
+    const flush = () => {
+        if (currentChunk.length === 0) return;
+        chunks.push(currentChunk.map((item) => item.content).join("\n\n"));
+        currentChunk = [];
+        currentLen = 0;
+    };
+
+    for (const atom of atoms) {
+        const atomLen = atom.content.length;
+
+        if (atomLen > maxLength) {
+            flush();
+            if (atom.type === "code") {
+                chunks.push(...sliceCodeBlock(atom.content, maxLength));
+            } else {
+                chunks.push(...sliceContent(atom.content, maxLength));
+            }
             continue;
         }
-        const record = block as Record<string, unknown>;
-        if (record.type === "text" && typeof record.text === "string") {
-            parts.push(record.text);
-        } else if (!("type" in record) && typeof record.text === "string") {
-            parts.push(record.text);
+
+        const delimiterLen = currentChunk.length > 0 ? 2 : 0;
+        if (currentLen + delimiterLen + atomLen > maxLength) {
+            flush();
+        }
+
+        currentChunk.push(atom);
+        currentLen += (currentChunk.length > 1 ? 2 : 0) + atomLen;
+    }
+
+    flush();
+    return chunks;
+}
+
+/**
+ * Split content into at most `limit` message chunks suitable for chat platforms.
+ *
+ * Priority:
+ *  1. If content exceeds `maxLength`, group atoms up to `maxLength` while keeping
+ *     code blocks intact (slicing oversized code blocks line-by-line with fences).
+ *  2. Otherwise, split by double newlines (`\n\n`) while keeping code blocks intact.
+ *
+ * When raw chunks exceed `limit`, they are distributed evenly across `limit` groups.
+ * @param content - The message content to split.
+ * @param maxLength - Maximum character length per message allowed by the platform.
+ * @param limit - Maximum number of messages allowed per send (use Infinity for no cap).
+ * @returns Array of message strings, each <= maxLength.
+ */
+export function buildMessageChunks(
+    content: string,
+    maxLength: number,
+    limit: number = Infinity,
+): string[] {
+    if (maxLength <= 0 || !content || !content.trim()) {
+        return [];
+    }
+
+    const segments = parseMarkdown(content);
+    const atoms: MarkdownSegment[] = [];
+
+    for (const seg of segments) {
+        if (seg.type === "code") {
+            atoms.push(seg);
+        } else {
+            const parts = seg.content.split("\n\n");
+            for (const part of parts) {
+                const trimmed = part.trim();
+                if (trimmed) {
+                    atoms.push({type: "text", content: trimmed});
+                }
+            }
         }
     }
-    return parts.join("");
+
+    let raw: string[];
+    if (content.length > maxLength) {
+        raw = groupAtoms(atoms, maxLength);
+    } else {
+        raw = atoms.map((a) => a.content);
+        if (raw.length === 0) {
+            const trimmed = content.trim();
+            if (trimmed) {
+                raw = [trimmed];
+            }
+        }
+    }
+
+    if (raw.length <= limit) {
+        return raw;
+    }
+
+    const groups: string[] = [];
+    const baseSize = Math.floor(raw.length / limit);
+    const extra = raw.length % limit;
+    let index = 0;
+
+    for (let i = 0; i < limit; i++) {
+        const groupSize = i < extra ? baseSize + 1 : baseSize;
+        const groupChunks = raw.slice(index, index + groupSize);
+        groups.push(groupChunks.join("\n\n"));
+        index += groupSize;
+    }
+
+    return groups;
 }
