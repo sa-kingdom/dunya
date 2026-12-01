@@ -1,8 +1,13 @@
 import {Events, ChannelType, Message, GuildMember, type AnyThreadChannel} from "discord.js";
 import {useClient} from "../init/discord.ts";
 import {chatWithAI, type ChatContext} from "../agents/chat.ts";
-import {getMust} from "../config.ts";
-import {buildMessageChunks} from "../utils/text.ts";
+import {get, getMust} from "../config.ts";
+import {
+    buildMessageChunks,
+    extractDiscordMessageLinks,
+    formatRecentChannelMessages,
+    type RecentChannelMessageItem,
+} from "../utils/text.ts";
 import Discussion, {threadToDiscussion, threadToTags} from "../models/discussion.ts";
 import Media from "../models/media.ts";
 import Post, {messageToPost} from "../models/post.ts";
@@ -17,7 +22,89 @@ const guildId = getMust("DISCORD_GUILD_ID");
 const channelIdForum = getMust("DISCORD_CHANNEL_ID_FORUM");
 
 const TYPING_INTERVAL_MS = 8_000;
+const RECENT_CONTEXT_LIMIT = Math.min(
+    Math.max(Number(get("DISCORD_CONTEXT_MESSAGES")) || 15, 1),
+    50,
+);
 const channelQueues = new Map<string, Promise<void>>();
+
+/**
+ * Convert a Discord message into a compact context item.
+ * @param msg - Discord message to summarize.
+ * @returns Normalized context item.
+ */
+function toContextItem(msg: Message): RecentChannelMessageItem {
+    return {
+        authorName:
+            msg.member?.nickname ||
+            msg.member?.displayName ||
+            msg.author.displayName ||
+            msg.author.username,
+        isSelf: msg.author.id === client.user?.id,
+        content: msg.cleanContent || msg.content,
+        timestampMs: msg.createdTimestamp,
+        attachments: Array.from(msg.attachments.values()).map((att) => att.name),
+    };
+}
+
+/**
+ * Fetch recent ambient messages from the current channel before `message.id`
+ * so the agent sees ongoing human conversation and survives restarts seamlessly.
+ * @param message - Triggering Discord message.
+ * @returns Formatted chronological context string, or empty string on failure.
+ */
+async function fetchRecentChannelContext(message: Message): Promise<string> {
+    try {
+        const fetched = await message.channel.messages.fetch({
+            limit: RECENT_CONTEXT_LIMIT,
+            before: message.id,
+        });
+        if (fetched.size === 0) {
+            return "";
+        }
+        const items = Array.from(fetched.values()).map(toContextItem);
+        return formatRecentChannelMessages(items, 3000);
+    } catch (error) {
+        console.warn("Failed to fetch recent channel context:", error);
+        return "";
+    }
+}
+
+/**
+ * Resolve same-guild Discord message links included in the user's message.
+ * @param message - Triggering Discord message.
+ * @returns Formatted linked messages string, or empty string when none.
+ */
+async function fetchLinkedMessagesContext(message: Message): Promise<string> {
+    const links = extractDiscordMessageLinks(message.content, 3)
+        .filter((link) => link.guildId === guildId);
+    if (links.length === 0) {
+        return "";
+    }
+
+    const fetchedItems = await Promise.all(links.map(async (link) => {
+        try {
+            const targetChannel = client.channels.cache.get(link.channelId) ??
+                await client.channels.fetch(link.channelId);
+            if (!targetChannel || !("messages" in targetChannel)) {
+                return null;
+            }
+            const targetMsg = await targetChannel.messages.fetch(link.messageId);
+            return toContextItem(targetMsg);
+        } catch (error) {
+            console.warn(
+                `Failed to fetch linked message ${link.channelId}/${link.messageId}:`,
+                error,
+            );
+            return null;
+        }
+    }));
+
+    const validItems = fetchedItems.filter(
+        (item): item is RecentChannelMessageItem => item !== null,
+    );
+    return formatRecentChannelMessages(validItems, 1500);
+}
 
 /**
  * Run an async task while keeping the Discord typing indicator active.
@@ -219,6 +306,17 @@ async function replyMessage(message: Message): Promise<void> {
             context.referencedMessageAuthorName =
                 referencedMessage.member?.displayName || referencedMessage.author.username;
             context.referencedMessageContent = referencedMessage.content;
+        }
+
+        const [recentMessages, linkedMessages] = await Promise.all([
+            fetchRecentChannelContext(message),
+            fetchLinkedMessagesContext(message),
+        ]);
+        if (recentMessages) {
+            context.recentMessages = recentMessages;
+        }
+        if (linkedMessages) {
+            context.linkedMessages = linkedMessages;
         }
 
         try {

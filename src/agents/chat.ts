@@ -54,12 +54,13 @@ import {
 // Define the system prompt with a clear and authoritative persona for the agent
 const systemPrompt = readFileSync("settings.txt", "utf-8").trim();
 
-// Track per-channel in-memory conversation history with TTL and LRU eviction
+// Track per-channel in-memory conversation history with TTL, LRU, and sliding window
 const EMPTY_RESPONSE_FALLBACK = "我剛剛走神了一下，你再說一次看看";
 const conversationStore = new ConversationStore({
     maxChannels: Number(get("AGENT_MAX_CHANNELS")) || 500,
-    ttlMs: Number(get("AGENT_CONVERSATION_TTL_MS")) || 2 * 60 * 60 * 1000,
-    maxTurnsPerEpoch: 30,
+    ttlMs: Number(get("AGENT_CONVERSATION_TTL_MS")) || 6 * 60 * 60 * 1000,
+    maxTurns: Number(get("AGENT_MAX_TURNS")) || 30,
+    maxMessages: Number(get("AGENT_MAX_MESSAGES")) || 60,
 });
 
 /**
@@ -153,6 +154,8 @@ export interface ChatContext {
     threadName?: string;
     threadTags?: string;
     attachmentsSummary?: string;
+    recentMessages?: string;
+    linkedMessages?: string;
     [key: string]: unknown;
 }
 
@@ -212,6 +215,12 @@ async function prepareChatTurn(
     if (context.attachmentsSummary) {
         promptContext.attachmentsSummary = context.attachmentsSummary;
     }
+    if (context.recentMessages) {
+        promptContext.recentMessages = context.recentMessages;
+    }
+    if (context.linkedMessages) {
+        promptContext.linkedMessages = context.linkedMessages;
+    }
     if (context.referencedMessageAuthorName && context.referencedMessageContent) {
         promptContext.referencedMessageAuthorName = context.referencedMessageAuthorName;
         promptContext.referencedMessageContent = context.referencedMessageContent;
@@ -247,8 +256,7 @@ export async function chatWithAI(
         streamResult.response,
     ]);
 
-    conversationStore.commitMessages(context.channelId, [
-        ...history,
+    conversationStore.commitTurn(context.channelId, [
         userMessage,
         ...response.messages,
     ]);
@@ -285,8 +293,7 @@ export async function* chatWithAIStream(
     }
 
     const response = await streamResult.response;
-    conversationStore.commitMessages(context.channelId, [
-        ...history,
+    conversationStore.commitTurn(context.channelId, [
         userMessage,
         ...response.messages,
     ]);

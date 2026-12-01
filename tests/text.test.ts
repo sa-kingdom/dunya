@@ -1,5 +1,11 @@
 import {describe, expect, it} from "bun:test";
-import {buildMessageChunks, parseMarkdown, sliceContent} from "../src/utils/text.ts";
+import {
+    buildMessageChunks,
+    extractDiscordMessageLinks,
+    formatRecentChannelMessages,
+    parseMarkdown,
+    sliceContent,
+} from "../src/utils/text.ts";
 
 describe("sliceContent", () => {
     it("returns empty array for empty content or non-positive maxLength", () => {
@@ -79,6 +85,55 @@ describe("parseMarkdown and buildMessageChunks", () => {
         expect(chunks).toEqual([
             "p1\n\np2\n\np3",
             "p4\n\np5",
+        ]);
+    });
+});
+
+describe("formatRecentChannelMessages", () => {
+    it("sorts chronologically, tags self replies, and respects maxChars by keeping newest", () => {
+        const formatted = formatRecentChannelMessages([
+            {
+                authorName: "Dunya",
+                isSelf: true,
+                content: "我看一下",
+                timestampMs: Date.UTC(2026, 11, 1, 10, 2),
+            },
+            {
+                authorName: "Alice",
+                content: "剛剛 Redis 掛了",
+                timestampMs: Date.UTC(2026, 11, 1, 10, 1),
+                attachments: ["log.txt"],
+            },
+        ], 3000);
+
+        expect(formatted).toBe(
+            "[10:01] Alice: 剛剛 Redis 掛了 [attachments: log.txt]\n" +
+            "[10:02] Dunya (you): 我看一下",
+        );
+
+        // Tight budget keeps only the newest message
+        const tight = formatRecentChannelMessages([
+            {authorName: "Alice", content: "older message 123456", timestampMs: 1000},
+            {authorName: "Bob", content: "latest", timestampMs: 2000},
+        ], 25);
+        expect(tight).toBe("[00:00] Bob: latest");
+    });
+});
+
+describe("extractDiscordMessageLinks", () => {
+    it("extracts deduplicated links across discord domains up to maxLinks", () => {
+        const text = [
+            "看一下 https://discord.com/channels/111/222/333",
+            "重複 https://ptb.discord.com/channels/111/222/333",
+            "另一則 https://canary.discordapp.com/channels/111/444/555",
+            "第三則 https://discord.com/channels/111/666/777",
+            "超過上限 https://discord.com/channels/111/888/999",
+        ].join(" ");
+
+        expect(extractDiscordMessageLinks(text, 3)).toEqual([
+            {guildId: "111", channelId: "222", messageId: "333"},
+            {guildId: "111", channelId: "444", messageId: "555"},
+            {guildId: "111", channelId: "666", messageId: "777"},
         ]);
     });
 });

@@ -364,3 +364,112 @@ export function buildMessageChunks(
 
     return groups;
 }
+
+export interface RecentChannelMessageItem {
+    authorName: string;
+    isSelf?: boolean;
+    content: string;
+    timestampMs: number;
+    attachments?: string[];
+}
+
+export interface DiscordMessageLink {
+    guildId: string;
+    channelId: string;
+    messageId: string;
+}
+
+const DISCORD_MESSAGE_LINK_REGEX =
+    /https?:\/\/(?:[a-zA-Z0-9-]+\.)?discord(?:app)?\.com\/channels\/(\d+|@me)\/(\d+)\/(\d+)/gi;
+const MAX_SINGLE_CONTEXT_MESSAGE_CHARS = 300;
+
+/**
+ * Format recent channel messages chronologically within a character budget,
+ * prioritizing the newest messages so the model has accurate room context.
+ * @param items - Recent channel messages (any order; sorted ascending internally).
+ * @param maxChars - Total character budget for the formatted block.
+ * @returns Formatted multi-line context string, or empty string when none.
+ */
+export function formatRecentChannelMessages(
+    items: RecentChannelMessageItem[],
+    maxChars: number = 3000,
+): string {
+    if (items.length === 0 || maxChars <= 0) {
+        return "";
+    }
+
+    const sorted = [...items].sort((a, b) => a.timestampMs - b.timestampMs);
+    const formattedLines: string[] = [];
+
+    for (const item of sorted) {
+        const cleanBody = item.content.replace(/\s+/g, " ").trim();
+        const truncatedBody = cleanBody.length > MAX_SINGLE_CONTEXT_MESSAGE_CHARS ?
+            `${cleanBody.slice(0, MAX_SINGLE_CONTEXT_MESSAGE_CHARS)}...` :
+            cleanBody;
+        const attachmentNote = item.attachments && item.attachments.length > 0 ?
+            ` [attachments: ${item.attachments.join(", ")}]` :
+            "";
+        if (!truncatedBody && !attachmentNote) {
+            continue;
+        }
+        const timeStr = new Date(item.timestampMs).toISOString().slice(11, 16);
+        const selfTag = item.isSelf ? " (you)" : "";
+        formattedLines.push(
+            `[${timeStr}] ${item.authorName}${selfTag}: ${truncatedBody}${attachmentNote}`.trim(),
+        );
+    }
+
+    if (formattedLines.length === 0) {
+        return "";
+    }
+
+    // Keep as many newest lines as fit inside maxChars
+    const kept: string[] = [];
+    let usedChars = 0;
+    for (let i = formattedLines.length - 1; i >= 0; i--) {
+        const line = formattedLines[i];
+        const needed = line.length + (kept.length > 0 ? 1 : 0);
+        if (usedChars + needed > maxChars) {
+            break;
+        }
+        kept.push(line);
+        usedChars += needed;
+    }
+
+    return kept.reverse().join("\n");
+}
+
+/**
+ * Extract deduplicated Discord message links from message text.
+ * @param content - Raw message text.
+ * @param maxLinks - Maximum number of unique links to return.
+ * @returns Array of parsed Discord message link coordinates.
+ */
+export function extractDiscordMessageLinks(
+    content: string,
+    maxLinks: number = 3,
+): DiscordMessageLink[] {
+    if (!content || maxLinks <= 0) {
+        return [];
+    }
+
+    const results: DiscordMessageLink[] = [];
+    const seen = new Set<string>();
+    const regex = new RegExp(DISCORD_MESSAGE_LINK_REGEX.source, "gi");
+
+    for (const match of content.matchAll(regex)) {
+        const [, linkGuildId, linkChannelId, linkMessageId] = match;
+        if (!linkGuildId || !linkChannelId || !linkMessageId) continue;
+        const key = `${linkGuildId}:${linkChannelId}:${linkMessageId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push({
+            guildId: linkGuildId,
+            channelId: linkChannelId,
+            messageId: linkMessageId,
+        });
+        if (results.length >= maxLinks) break;
+    }
+
+    return results;
+}

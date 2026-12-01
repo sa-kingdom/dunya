@@ -1,32 +1,35 @@
 import type {ModelMessage, ToolSet} from "ai";
 
 export interface ConversationEntry {
-    messages: ModelMessage[];
-    turns: number;
+    batches: ModelMessage[][];
     lastAccessedAt: number;
 }
 
 export interface ConversationStoreOptions {
     maxChannels?: number;
     ttlMs?: number;
+    maxTurns?: number;
     maxTurnsPerEpoch?: number;
+    maxMessages?: number;
 }
 
 /**
- * Bounded, TTL-aware in-memory conversation store with LRU eviction.
- * Prevents unbounded memory growth from ephemeral web chat sessions while
- * capping per-channel turn history.
+ * Bounded, TTL-aware in-memory conversation store with LRU eviction and
+ * turn-batch sliding window trimming. Keeping messages grouped by turn ensures
+ * old turns drop smoothly without cliff resets or orphaned tool messages.
  */
 export class ConversationStore {
     private readonly entries = new Map<string, ConversationEntry>();
     private readonly maxChannels: number;
     private readonly ttlMs: number;
-    private readonly maxTurnsPerEpoch: number;
+    private readonly maxTurns: number;
+    private readonly maxMessages: number;
 
     constructor(options: ConversationStoreOptions = {}) {
         this.maxChannels = options.maxChannels ?? 500;
-        this.ttlMs = options.ttlMs ?? 2 * 60 * 60 * 1000;
-        this.maxTurnsPerEpoch = options.maxTurnsPerEpoch ?? 30;
+        this.ttlMs = options.ttlMs ?? 6 * 60 * 60 * 1000;
+        this.maxTurns = options.maxTurns ?? options.maxTurnsPerEpoch ?? 30;
+        this.maxMessages = options.maxMessages ?? 60;
     }
 
     /**
@@ -47,8 +50,24 @@ export class ConversationStore {
     }
 
     /**
-     * Begin a new turn for a channel: prunes stale entries, resets the channel
-     * if it reached `maxTurnsPerEpoch`, touches LRU order, and returns prior history.
+     * Trim oldest turn batches when the channel exceeds maxTurns or maxMessages.
+     * Always preserves at least the most recent batch and never splits a turn.
+     * @param batches - Mutable list of per-turn message batches.
+     */
+    private trimBatches(batches: ModelMessage[][]): void {
+        while (batches.length > this.maxTurns) {
+            batches.shift();
+        }
+        let totalMessages = batches.reduce((sum, batch) => sum + batch.length, 0);
+        while (batches.length > 1 && totalMessages > this.maxMessages) {
+            const removed = batches.shift();
+            totalMessages -= removed ? removed.length : 0;
+        }
+    }
+
+    /**
+     * Begin a new turn for a channel: prunes stale entries, touches LRU order,
+     * and returns the flattened prior history.
      * @param channelId - Channel or session identifier.
      * @param now - Current timestamp in milliseconds.
      * @returns Snapshot of prior messages for this turn.
@@ -56,11 +75,9 @@ export class ConversationStore {
     prepareTurn(channelId: string, now: number = Date.now()): ModelMessage[] {
         this.prune(now);
         const existing = this.entries.get(channelId);
-        if (!existing || existing.turns >= this.maxTurnsPerEpoch) {
-            this.entries.delete(channelId);
+        if (!existing) {
             this.entries.set(channelId, {
-                messages: [],
-                turns: 1,
+                batches: [],
                 lastAccessedAt: now,
             });
             this.prune(now);
@@ -69,14 +86,37 @@ export class ConversationStore {
 
         // Refresh LRU order by re-inserting at the end of the Map
         this.entries.delete(channelId);
-        existing.turns += 1;
         existing.lastAccessedAt = now;
         this.entries.set(channelId, existing);
-        return [...existing.messages];
+        return existing.batches.flat();
     }
 
     /**
-     * Save the updated message list for a channel after a successful model response.
+     * Append a completed turn batch (user message + model/tool response messages)
+     * and trim oldest batches via the sliding window.
+     * @param channelId - Channel or session identifier.
+     * @param turnMessages - Complete message list produced during this single turn.
+     * @param now - Current timestamp in milliseconds.
+     */
+    commitTurn(
+        channelId: string,
+        turnMessages: ModelMessage[],
+        now: number = Date.now(),
+    ): void {
+        if (turnMessages.length === 0) return;
+        const existing = this.entries.get(channelId);
+        const batches = existing ? [...existing.batches, [...turnMessages]] : [[...turnMessages]];
+        this.trimBatches(batches);
+        this.entries.delete(channelId);
+        this.entries.set(channelId, {
+            batches,
+            lastAccessedAt: now,
+        });
+        this.prune(now);
+    }
+
+    /**
+     * Replace the stored message list for a channel as a single batch.
      * @param channelId - Channel or session identifier.
      * @param messages - Complete updated message array.
      * @param now - Current timestamp in milliseconds.
@@ -86,12 +126,11 @@ export class ConversationStore {
         messages: ModelMessage[],
         now: number = Date.now(),
     ): void {
-        const existing = this.entries.get(channelId);
-        const turns = existing?.turns ?? 1;
+        const batches = messages.length > 0 ? [[...messages]] : [];
+        this.trimBatches(batches);
         this.entries.delete(channelId);
         this.entries.set(channelId, {
-            messages,
-            turns,
+            batches,
             lastAccessedAt: now,
         });
         this.prune(now);
@@ -118,7 +157,7 @@ export class ConversationStore {
             this.entries.delete(channelId);
             return [];
         }
-        return [...entry.messages];
+        return entry.batches.flat();
     }
 
     /** Number of active channels currently stored. */
