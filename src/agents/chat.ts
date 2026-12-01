@@ -1,12 +1,29 @@
 import {readFileSync} from "node:fs";
 
-import {createAgent, DynamicStructuredTool} from "langchain";
-import {ChatOpenAI} from "@langchain/openai";
-import {MemorySaver} from "@langchain/langgraph";
+import {
+    ToolLoopAgent,
+    stepCountIs,
+    type ModelMessage,
+    type ToolSet,
+} from "ai";
+import {createOpenAICompatible} from "@ai-sdk/openai-compatible";
 
 import {get, getFallback, getMust} from "../config.ts";
-import {extractTextFromMessageContent, toPromptWithContext} from "../utils/text.ts";
+import {toPromptWithContext} from "../utils/text.ts";
 import Soul from "../models/soul.ts";
+import {
+    buildToolSet,
+    filterWebTools,
+    stripReasoningContentFromMessages,
+    webExcludedTools,
+} from "./helpers.ts";
+
+export {
+    buildToolSet,
+    filterWebTools,
+    stripReasoningContentFromMessages,
+    webExcludedTools,
+};
 
 import {
     createCurrentTimeTool,
@@ -35,115 +52,82 @@ import {
 // Define the system prompt with a clear and authoritative persona for the agent
 const systemPrompt = readFileSync("settings.txt", "utf-8").trim();
 
-// Configure the checkpointer for persistent state management across interactions
-const checkpointer = new MemorySaver();
-
-// Track per-channel conversation epochs and turn counts to bound in-memory state
+// Track per-channel in-memory conversation history and turn counts
 const MAX_TURNS_PER_EPOCH = 30;
-const threadEpochs = new Map<string, number>();
+const threadMessages = new Map<string, ModelMessage[]>();
 const threadTurnCounts = new Map<string, number>();
-
-/**
- * Resolve the active LangGraph thread ID for a channel, rotating epochs
- * automatically when a conversation exceeds MAX_TURNS_PER_EPOCH turns.
- * @param channelId - Discord channel ID or web chat session key.
- * @returns Versioned thread ID for the checkpointer.
- */
-function resolveThreadId(channelId: string): string {
-    const turns = threadTurnCounts.get(channelId) ?? 0;
-    if (turns >= MAX_TURNS_PER_EPOCH) {
-        resetConversation(channelId);
-    }
-    const epoch = threadEpochs.get(channelId) ?? 0;
-    threadTurnCounts.set(channelId, (threadTurnCounts.get(channelId) ?? 0) + 1);
-    return epoch === 0 ? channelId : `${channelId}#${epoch}`;
-}
 
 /**
  * Reset the in-memory conversation history for a channel or thread.
  * @param channelId - Discord channel ID or web chat session key.
  */
 export function resetConversation(channelId: string): void {
-    const currentEpoch = threadEpochs.get(channelId) ?? 0;
-    const oldThreadId = currentEpoch === 0 ? channelId : `${channelId}#${currentEpoch}`;
-    // Clean up old checkpoint storage when supported by MemorySaver
-    const storage = (checkpointer as unknown as {
-        storage?: Record<string, unknown>;
-        writes?: Record<string, unknown>;
-    });
-    if (storage.storage && oldThreadId in storage.storage) {
-        delete storage.storage[oldThreadId];
-    }
-    threadEpochs.set(channelId, currentEpoch + 1);
+    threadMessages.delete(channelId);
     threadTurnCounts.set(channelId, 0);
 }
 
-// Get model name from config
+/**
+ * Read the current in-memory message history for a channel (for testing/inspection).
+ * @param channelId - Discord channel ID or web chat session key.
+ * @returns Stored message array for the channel.
+ */
+export function getConversationHistory(channelId: string): ModelMessage[] {
+    return threadMessages.get(channelId) ?? [];
+}
+
+// Get model and provider settings from config
 const modelName = getFallback("AGENT_MODEL", "openai/gpt-oss-120b");
+const maxSteps = Number(get("AGENT_MAX_STEPS")) || 10;
 
-// Initialize the reasoning engine
-const model = new ChatOpenAI({
-    model: modelName,
+// Initialize the OpenAI-compatible provider
+const provider = createOpenAICompatible({
+    name: "openai-compatible",
+    baseURL: get("OPENAI_BASE_URL") || "https://api.openai.com/v1",
+    apiKey: get("OPENAI_API_KEY"),
+    transformRequestBody: stripReasoningContentFromMessages,
 });
 
-// Define tools for agent capabilities
-const toolsArray = [
-    createCurrentTimeTool(),
-    createDiscordGetGuilds(),
-    createDiscordGetTextChannels(),
-    createDiscordGetMessages(),
-    createDiscordSendMessages(),
-    createDiscordChannelSearch(),
-    createSoulReadTool(),
-    createSoulWriteTool(),
-    createSoulAppendTool(),
-    createSoulFindTool(),
-    createSoulReplaceTool(),
-    createSoulClearTool(),
-    createBrowserSearchTool(get("TAVILY_API_KEY")),
-    createBrowserExtractTool(get("TAVILY_API_KEY")),
-    createOpenWeatherMapTool(get("OPENWEATHER_API_KEY")),
-    createCodeExecutionTool(),
-    createKnowledgeRetrievalTool(),
-    createDiscussionGetHotTopics(),
-    createDiscussionSearchTool(),
-    createDiscussionGetDetailTool(),
-    createDiscussionListBoardsTool(),
-];
+const model = provider(modelName);
 
 // Define tools for agent capabilities
-const tools: DynamicStructuredTool[] | any[] = toolsArray.filter(Boolean);
+const tools: ToolSet = buildToolSet({
+    current_time: createCurrentTimeTool(),
+    discord_get_guilds: createDiscordGetGuilds(),
+    discord_get_text_channels: createDiscordGetTextChannels(),
+    discord_get_messages: createDiscordGetMessages(),
+    discord_send_messages: createDiscordSendMessages(),
+    discord_channel_search: createDiscordChannelSearch(),
+    soul_read: createSoulReadTool(),
+    soul_write: createSoulWriteTool(),
+    soul_append: createSoulAppendTool(),
+    soul_find: createSoulFindTool(),
+    soul_replace: createSoulReplaceTool(),
+    soul_clear: createSoulClearTool(),
+    browser_search: createBrowserSearchTool(get("TAVILY_API_KEY")),
+    browser_extract: createBrowserExtractTool(get("TAVILY_API_KEY")),
+    open_weather: createOpenWeatherMapTool(get("OPENWEATHER_API_KEY")),
+    code_execution: createCodeExecutionTool(),
+    retrieve_knowledge: createKnowledgeRetrievalTool(),
+    discussion_get_hot_topics: createDiscussionGetHotTopics(),
+    discussion_search: createDiscussionSearchTool(),
+    discussion_get_detail: createDiscussionGetDetailTool(),
+    discussion_list_boards: createDiscussionListBoardsTool(),
+});
 
-// Create the production-ready ReAct agent using the modern createAgent factory
-export const agent = createAgent({
+// Create the production-ready ReAct agent using Vercel AI SDK ToolLoopAgent
+export const agent = new ToolLoopAgent({
     model,
+    instructions: systemPrompt,
     tools,
-    checkpointer,
-    systemPrompt,
+    stopWhen: stepCountIs(maxSteps),
 });
-
-// Tools that must never be reachable from the unauthenticated web chat:
-// live Discord guild access and the shared persistent persona state.
-const webExcludedTools = new Set([
-    "discord_get_guilds",
-    "discord_get_text_channels",
-    "discord_get_messages",
-    "discord_send_messages",
-    "discord_channel_search",
-    "soul_read",
-    "soul_write",
-    "soul_append",
-    "soul_find",
-    "soul_replace",
-    "soul_clear",
-]);
 
 // Restricted agent instance for the anonymous web chat channel.
-export const webChatAgent = createAgent({
+export const webChatAgent = new ToolLoopAgent({
     model,
-    tools: tools.filter((tool) => !webExcludedTools.has(tool.name)),
-    checkpointer,
-    systemPrompt,
+    instructions: systemPrompt,
+    tools: filterWebTools(tools),
+    stopWhen: stepCountIs(maxSteps),
 });
 
 /**
@@ -165,7 +149,7 @@ export interface ChatContext {
     threadName?: string;
     threadTags?: string;
     attachmentsSummary?: string;
-    [key: string]: any;
+    [key: string]: unknown;
 }
 
 /**
@@ -193,7 +177,12 @@ export async function chatWithAI(
     context: ChatContext,
     textPrompt: string,
 ): Promise<string> {
-    const threadId = resolveThreadId(context.channelId);
+    const turns = threadTurnCounts.get(context.channelId) ?? 0;
+    if (turns >= MAX_TURNS_PER_EPOCH) {
+        resetConversation(context.channelId);
+    }
+    threadTurnCounts.set(context.channelId, (threadTurnCounts.get(context.channelId) ?? 0) + 1);
+
     const soulContent = await readSoul();
 
     const promptContext: Record<string, string> = {
@@ -225,33 +214,27 @@ export async function chatWithAI(
     }
 
     const promptWithContext = toPromptWithContext(textPrompt, promptContext);
-    const config = {configurable: {thread_id: threadId}};
+    const userMessage: ModelMessage = {role: "user", content: promptWithContext};
+    const history = threadMessages.get(context.channelId) ?? [];
 
     // Select the agent instance by channel type: the anonymous web chat
     // runs the restricted instance without Discord and persona tools.
     const activeAgent = context.channelType === "chat" ? webChatAgent : agent;
 
-    const initialState = await activeAgent.graph.getState(config);
-    const initialMessagesCount = initialState.values?.messages?.length || 0;
+    const streamResult = await activeAgent.stream({
+        messages: [...history, userMessage],
+    });
+    const [rawText, response] = await Promise.all([
+        streamResult.text,
+        streamResult.response,
+    ]);
 
-    const result = await activeAgent.invoke(
-        {messages: [{role: "user", content: promptWithContext}]},
-        config,
-    );
+    threadMessages.set(context.channelId, [
+        ...history,
+        userMessage,
+        ...response.messages,
+    ]);
 
-    const newMessages = result.messages.slice(initialMessagesCount);
-    let responseText = "";
-
-    for (const msg of newMessages) {
-        const type = msg.type;
-        if (type === "ai" && msg.content) {
-            const extracted = extractTextFromMessageContent(msg.content).trim();
-            if (extracted) {
-                responseText = extracted;
-            }
-        }
-    }
-
-    return responseText;
+    const responseText = rawText.trim();
+    return responseText || "抱歉，我暫時無法回應你的訊息。";
 }
-

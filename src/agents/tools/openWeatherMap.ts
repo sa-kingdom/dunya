@@ -1,11 +1,5 @@
+import {tool} from "ai";
 import {z} from "zod";
-
-import {
-    tool,
-} from "@langchain/core/tools";
-import type {
-    StructuredToolInterface,
-} from "@langchain/core/tools";
 
 import {
     OpenWeatherAPI,
@@ -61,15 +55,22 @@ async function normalizeLocation(
  * @param apiKey - API key.
  * @returns Configured tool when possible.
  */
-export function createOpenWeatherMapTool(
-    apiKey?: string,
-): StructuredToolInterface | null {
+export function createOpenWeatherMapTool(apiKey?: string) {
     if (!apiKey) {
         return null;
     }
 
-    return tool(
-        async ({location}: { location?: string | null }) => {
+    return tool({
+        description: "Fetch current weather information for a location.",
+        inputSchema: z.object({
+            location: z
+                .string()
+                .min(1)
+                .describe("City or location name.")
+                .nullable()
+                .default("Taipei"),
+        }),
+        execute: async ({location}) => {
             console.info("[tool] open_weather", {location});
             try {
                 const normalizedLocation = await normalizeLocation(
@@ -88,17 +89,5 @@ export function createOpenWeatherMapTool(
                 return "Error fetching weather data.";
             }
         },
-        {
-            name: "open_weather",
-            description: "Fetch current weather information for a location.",
-            schema: z.object({
-                location: z
-                    .string()
-                    .min(1)
-                    .describe("City or location name.")
-                    .nullable()
-                    .default("Taipei"),
-            }),
-        },
-    );
+    });
 }

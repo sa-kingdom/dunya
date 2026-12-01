@@ -1,13 +1,9 @@
+import {tool} from "ai";
 import {z} from "zod";
 import {
     getQuickJS,
     type QuickJSContext,
 } from "quickjs-emscripten";
-
-import {
-    tool,
-} from "@langchain/core/tools";
-import type {StructuredToolInterface} from "@langchain/core/tools";
 
 // Default configuration for the sandbox.
 const DEFAULT_TIMEOUT_MS = 5000;
@@ -235,9 +231,34 @@ function formatResult(result: ExecutionResult): string {
  * Factory that creates the code execution tool definition.
  * @returns The configured code execution tool.
  */
-export function createCodeExecutionTool(): StructuredToolInterface {
-    return tool(
-        async ({code, timeoutMs}) => {
+export function createCodeExecutionTool() {
+    return tool({
+        description: [
+            "Execute JavaScript code in a secure QuickJS WASM sandbox.",
+            "",
+            "GUIDELINES:",
+            "- Use this tool for ANY mathematical operations, logic verification, or data processing, no matter how simple (even 1+1).",
+            "- DO NOT rely on your internal text prediction for numerical results; always verify via this tool to guarantee 100% accuracy.",
+            "- For large integers (exceeding 15 digits), you MUST use BigInt (e.g., 100n) and return the result as a string (.toString()) to avoid precision loss.",
+            "- This is your primary engine for factual consistency in math and logic.",
+            "",
+            "The sandbox provides:",
+            "- Isolated QuickJS engine (ES2023 supported).",
+            "- Math, JSON, Date, and BigInt built-in objects.",
+            "- Synchronous execution only (no async/await).",
+            "",
+            "Return the last expression value to see the result, or use console.log() for output.",
+        ].join("\n"),
+        inputSchema: z.object({
+            code: z.string().describe(
+                "The JavaScript code to execute. Return a value or use console.log() to see output.",
+            ),
+            timeoutMs: z.number().max(30000).nullable().default(DEFAULT_TIMEOUT_MS).describe(
+                "Maximum execution time in milliseconds. " +
+                `Default: ${DEFAULT_TIMEOUT_MS}ms, Max: 30000ms.`,
+            ),
+        }),
+        execute: async ({code, timeoutMs}) => {
             console.info("[tool] code_execution");
             // Validate the code isn't empty.
             if (!code || code.trim().length === 0) {
@@ -252,33 +273,5 @@ export function createCodeExecutionTool(): StructuredToolInterface {
 
             return formatResult(result);
         },
-        {
-            name: "code_execution",
-            description: [
-                "Execute JavaScript code in a secure QuickJS WASM sandbox.",
-                "",
-                "GUIDELINES:",
-                "- Use this tool for ANY mathematical operations, logic verification, or data processing, no matter how simple (even 1+1).",
-                "- DO NOT rely on your internal text prediction for numerical results; always verify via this tool to guarantee 100% accuracy.",
-                "- For large integers (exceeding 15 digits), you MUST use BigInt (e.g., 100n) and return the result as a string (.toString()) to avoid precision loss.",
-                "- This is your primary engine for factual consistency in math and logic.",
-                "",
-                "The sandbox provides:",
-                "- Isolated QuickJS engine (ES2023 supported).",
-                "- Math, JSON, Date, and BigInt built-in objects.",
-                "- Synchronous execution only (no async/await).",
-                "",
-                "Return the last expression value to see the result, or use console.log() for output.",
-            ].join("\n"),
-            schema: z.object({
-                code: z.string().describe(
-                    "The JavaScript code to execute. Return a value or use console.log() to see output.",
-                ),
-                timeoutMs: z.number().max(30000).nullable().default(DEFAULT_TIMEOUT_MS).describe(
-                    "Maximum execution time in milliseconds. " +
-                    `Default: ${DEFAULT_TIMEOUT_MS}ms, Max: 30000ms.`,
-                ),
-            }),
-        },
-    );
+    });
 }

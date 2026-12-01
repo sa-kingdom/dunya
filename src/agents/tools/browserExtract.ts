@@ -1,9 +1,5 @@
+import {tool} from "ai";
 import {z} from "zod";
-
-import {
-    tool,
-    StructuredToolInterface,
-} from "@langchain/core/tools";
 
 import {
     tavily,
@@ -14,17 +10,19 @@ import {
  * @param apiKey - The Tavily API key.
  * @returns The configured tool when possible.
  */
-export function createBrowserExtractTool(
-    apiKey?: string,
-): StructuredToolInterface | null {
+export function createBrowserExtractTool(apiKey?: string) {
     if (!apiKey) {
         return null;
     }
 
     const tvly = tavily({apiKey});
 
-    return tool(
-        async ({urls}) => {
+    return tool({
+        description: "Extract clean content from specific URLs using Tavily.",
+        inputSchema: z.object({
+            urls: z.array(z.string()).describe("The list of URLs to extract content from"),
+        }),
+        execute: async ({urls}) => {
             console.info("[tool] browser_extract", {urls});
             try {
                 const extractResponse = await tvly.extract(urls);
@@ -37,12 +35,5 @@ export function createBrowserExtractTool(
                 return `Extraction failed: ${msg}`;
             }
         },
-        {
-            name: "browser_extract",
-            description: "Extract clean content from specific URLs using Tavily.",
-            schema: z.object({
-                urls: z.array(z.string()).describe("The list of URLs to extract content from"),
-            }),
-        },
-    );
+    });
 }

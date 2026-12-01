@@ -1,4 +1,4 @@
-import {tool} from "@langchain/core/tools";
+import {tool} from "ai";
 import {z} from "zod";
 import {listKnowledgeNames, loadKnowledge} from "../../init/knowledge.ts";
 
@@ -13,24 +13,21 @@ export function createKnowledgeRetrievalTool() {
         availableKnowledge.join(", ") :
         "(none available)";
 
-    return tool(
-        async ({knowledgeName}) => {
+    return tool({
+        description:
+            "Retrieve internal knowledge from the knowledge base. " +
+            `Available topics: ${knowledgeList}. ` +
+            "Check if any available topic matches the user query FIRST before using external search. " +
+            "If no relevant knowledge is available, use browser_search instead.",
+        inputSchema: z.object({
+            knowledgeName: z
+                .string()
+                .describe(`Knowledge name. Options: ${knowledgeList}`),
+        }),
+        execute: async ({knowledgeName}) => {
             console.info("[tool] retrieve_knowledge", {knowledgeName});
             const content = await loadKnowledge(knowledgeName);
             return content || "(none)";
         },
-        {
-            name: "retrieve_knowledge",
-            description:
-                "Retrieve internal knowledge from the knowledge base. " +
-                `Available topics: ${knowledgeList}. ` +
-                "Check if any available topic matches the user query FIRST before using external search. " +
-                "If no relevant knowledge is available, use browser_search instead.",
-            schema: z.object({
-                knowledgeName: z
-                    .string()
-                    .describe(`Knowledge name. Options: ${knowledgeList}`),
-            }),
-        },
-    );
+    });
 }
