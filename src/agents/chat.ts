@@ -1,4 +1,4 @@
-import {readFileSync} from "node:fs";
+import {readFileSync, statSync} from "node:fs";
 
 import {
     ToolLoopAgent,
@@ -10,19 +10,32 @@ import {createOpenAICompatible} from "@ai-sdk/openai-compatible";
 
 import {get, getFallback, getMust} from "../config.ts";
 import {toPromptWithContext} from "../utils/text.ts";
+import {SessionQueue, SessionQueueFullError} from "../utils/sessionQueue.ts";
 import Soul from "../models/soul.ts";
 import {
     buildToolSet,
+    classifyChatError,
     ConversationStore,
+    estimateMessageTokens,
+    estimateTokens,
     filterWebTools,
+    formatStoredUserMessage,
+    getInCharacterErrorFallback,
+    pruneMessagesForBudget,
     stripReasoningContentFromMessages,
     webExcludedTools,
 } from "./helpers.ts";
 
 export {
     buildToolSet,
+    classifyChatError,
     ConversationStore,
+    estimateMessageTokens,
+    estimateTokens,
     filterWebTools,
+    formatStoredUserMessage,
+    getInCharacterErrorFallback,
+    pruneMessagesForBudget,
     stripReasoningContentFromMessages,
     webExcludedTools,
 };
@@ -51,17 +64,61 @@ import {
     createDiscussionListBoardsTool,
 } from "./tools/index.ts";
 
-// Define the system prompt with a clear and authoritative persona for the agent
-const systemPrompt = readFileSync("settings.txt", "utf-8").trim();
+const SETTINGS_FILE_PATH = "settings.txt";
+const EMPTY_RESPONSE_FALLBACK = "我剛剛走神了一下，你再說一次看看";
+const CONVERGENCE_SYSTEM_NOTICE =
+    "時間快到了，請不要再呼叫任何工具，直接根據目前掌握的資訊用原本的語氣給出精簡完整的回覆。";
+const RETRY_BACKOFF_MS = 2000;
+
+let cachedSystemPrompt = readFileSync(SETTINGS_FILE_PATH, "utf-8").trim();
+let cachedSystemPromptMtime = -1;
+try {
+    cachedSystemPromptMtime = statSync(SETTINGS_FILE_PATH).mtimeMs;
+} catch {
+    // Keep initial prompt loaded above if stat fails
+}
+
+/**
+ * Load system instructions from settings.txt, hot-reloading automatically
+ * whenever the file modification timestamp changes.
+ * @returns Current trimmed system prompt text.
+ */
+function loadSystemPrompt(): string {
+    try {
+        const mtime = statSync(SETTINGS_FILE_PATH).mtimeMs;
+        if (mtime !== cachedSystemPromptMtime) {
+            cachedSystemPrompt = readFileSync(SETTINGS_FILE_PATH, "utf-8").trim();
+            cachedSystemPromptMtime = mtime;
+        }
+    } catch (error) {
+        console.warn("[Chat] Failed to reload settings.txt; using cached prompt:", error);
+    }
+    return cachedSystemPrompt;
+}
 
 // Track per-channel in-memory conversation history with TTL, LRU, and sliding window
-const EMPTY_RESPONSE_FALLBACK = "我剛剛走神了一下，你再說一次看看";
 const conversationStore = new ConversationStore({
     maxChannels: Number(get("AGENT_MAX_CHANNELS")) || 500,
     ttlMs: Number(get("AGENT_CONVERSATION_TTL_MS")) || 6 * 60 * 60 * 1000,
     maxTurns: Number(get("AGENT_MAX_TURNS")) || 30,
     maxMessages: Number(get("AGENT_MAX_MESSAGES")) || 60,
 });
+
+// Serialize concurrent turns per channel to prevent history race conditions
+const sessionQueue = new SessionQueue({
+    maxPending: Number(get("AGENT_QUEUE_MAX_PENDING")) || 3,
+});
+
+// Token budget and deadline configuration
+const contextLimit = Number(get("MODEL_CONTEXT_LIMIT")) || 131_072;
+const maxOutputTokens = Number(get("MODEL_MAX_OUTPUT")) || 8_192;
+const safetyMarginTokens = Number(get("MODEL_SAFETY_MARGIN")) || 8_192;
+const defaultTokenBudget = Math.max(
+    4_096,
+    contextLimit - maxOutputTokens - safetyMarginTokens,
+);
+const defaultSoftDeadlineMs = Number(get("AGENT_SOFT_DEADLINE_MS")) || 45_000;
+const defaultHardDeadlineMs = Number(get("AGENT_TIMEOUT_MS")) || 90_000;
 
 /**
  * Reset the in-memory conversation history for a channel or thread.
@@ -119,21 +176,66 @@ const tools: ToolSet = buildToolSet({
     discussion_list_boards: createDiscussionListBoardsTool(),
 });
 
-// Create the production-ready ReAct agent using Vercel AI SDK ToolLoopAgent
+const webTools: ToolSet = filterWebTools(tools);
+
+// Exported agent instances for direct reference / compatibility
 export const agent = new ToolLoopAgent({
     model,
-    instructions: systemPrompt,
+    instructions: cachedSystemPrompt,
     tools,
     stopWhen: stepCountIs(maxSteps),
 });
 
-// Restricted agent instance for the anonymous web chat channel.
 export const webChatAgent = new ToolLoopAgent({
     model,
-    instructions: systemPrompt,
-    tools: filterWebTools(tools),
+    instructions: cachedSystemPrompt,
+    tools: webTools,
     stopWhen: stepCountIs(maxSteps),
 });
+
+/**
+ * Create a lightweight per-turn ToolLoopAgent bound to fresh instructions,
+ * token-budget pruning, and soft-deadline convergence without sharing mutable
+ * per-turn state across concurrent channels.
+ * @param activeTools - ToolSet permitted for this channel.
+ * @param instructions - Current system instructions.
+ * @param tokenBudget - Token budget for prepareStep message pruning.
+ * @param softDeadlineMs - Soft deadline duration in milliseconds.
+ * @returns Configured ToolLoopAgent for this single turn.
+ */
+function createTurnAgent(
+    activeTools: ToolSet,
+    instructions: string,
+    tokenBudget: number,
+    softDeadlineMs: number,
+): ToolLoopAgent {
+    const softDeadlineAt = Date.now() + softDeadlineMs;
+    let convergenceTriggered = false;
+
+    return new ToolLoopAgent({
+        model,
+        instructions,
+        tools: activeTools,
+        stopWhen: stepCountIs(maxSteps),
+        prepareStep: async ({messages, stepNumber}) => {
+            const prunedMessages = pruneMessagesForBudget(messages, tokenBudget);
+            if (Date.now() >= softDeadlineAt) {
+                if (!convergenceTriggered) {
+                    convergenceTriggered = true;
+                    console.warn(
+                        `[Chat] Soft deadline reached at step ${stepNumber}; forcing convergence`,
+                    );
+                }
+                return {
+                    messages: prunedMessages,
+                    toolChoice: "none" as const,
+                    system: `${instructions}\n\n${CONVERGENCE_SYSTEM_NOTICE}`,
+                };
+            }
+            return {messages: prunedMessages};
+        },
+    });
+}
 
 /**
  * Chat context interface for user and channel details.
@@ -175,31 +277,34 @@ async function readSoul(): Promise<string> {
 }
 
 /**
- * Build prompt context, select the appropriate agent instance, and snapshot
+ * Build prompt context, select the appropriate toolset, and snapshot
  * conversation history for a single chat turn.
  * @param context - The channel and user context.
  * @param textPrompt - The user prompt text.
- * @returns Prepared agent, user message, and prior history.
+ * @returns Prepared tools, instructions, history, and request/stored user messages.
  */
 async function prepareChatTurn(
     context: ChatContext,
     textPrompt: string,
 ): Promise<{
-    activeAgent: typeof agent;
+    activeTools: ToolSet;
+    instructions: string;
     history: ModelMessage[];
     userMessage: ModelMessage;
     storedUserMessage: ModelMessage;
 }> {
     const history = conversationStore.prepareTurn(context.channelId);
+    const instructions = loadSystemPrompt();
     const soulContent = await readSoul();
 
+    const authorName = context.displayName || context.authorUsername || "Anonymous";
     const promptContext: Record<string, string> = {
         yourSoul: soulContent,
         guildId: context.guildId || "(none)",
         channelId: context.channelId,
         channelLocale: context.channelLocale || context.localeCode || "zh-TW",
         authorId: context.userId || "(none)",
-        authorName: context.displayName || context.authorUsername || "Anonymous",
+        authorName,
         authorUsername: context.authorUsername || context.displayName || "Anonymous",
         referMessageId: context.referMessageId || "(none)",
     };
@@ -229,13 +334,28 @@ async function prepareChatTurn(
 
     const promptWithContext = toPromptWithContext(textPrompt, promptContext);
     const userMessage: ModelMessage = {role: "user", content: promptWithContext};
-    const storedUserMessage: ModelMessage = {role: "user", content: textPrompt};
+    const storedUserMessage: ModelMessage = {
+        role: "user",
+        content: formatStoredUserMessage(textPrompt, {
+            authorId: context.userId,
+            authorName,
+        }),
+    };
 
-    // Select the agent instance by channel type: the anonymous web chat
-    // runs the restricted instance without Discord and persona tools.
-    const activeAgent = context.channelType === "chat" ? webChatAgent : agent;
+    // Select the toolset by channel type: the anonymous web chat
+    // runs the restricted toolset without Discord and persona tools.
+    const activeTools = context.channelType === "chat" ? webTools : tools;
 
-    return {activeAgent, history, userMessage, storedUserMessage};
+    return {activeTools, instructions, history, userMessage, storedUserMessage};
+}
+
+/**
+ * Delay execution for a given duration.
+ * @param ms - Delay in milliseconds.
+ * @returns Promise resolved after ms milliseconds.
+ */
+function delay(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 /**
@@ -248,28 +368,79 @@ export async function chatWithAI(
     context: ChatContext,
     textPrompt: string,
 ): Promise<string> {
-    const {
-        activeAgent,
-        history,
-        userMessage,
-        storedUserMessage,
-    } = await prepareChatTurn(context, textPrompt);
+    try {
+        return await sessionQueue.enqueue(context.channelId, async () => {
+            const {
+                activeTools,
+                instructions,
+                history,
+                userMessage,
+                storedUserMessage,
+            } = await prepareChatTurn(context, textPrompt);
 
-    const streamResult = await activeAgent.stream({
-        messages: [...history, userMessage],
-    });
-    const [rawText, response] = await Promise.all([
-        streamResult.text,
-        streamResult.response,
-    ]);
+            const executeAttempt = async (tokenBudget: number): Promise<string> => {
+                const turnAgent = createTurnAgent(
+                    activeTools,
+                    instructions,
+                    tokenBudget,
+                    defaultSoftDeadlineMs,
+                );
+                const streamResult = await turnAgent.stream({
+                    messages: [...history, userMessage],
+                    abortSignal: AbortSignal.timeout(defaultHardDeadlineMs),
+                });
+                const [rawText, response] = await Promise.all([
+                    streamResult.text,
+                    streamResult.response,
+                ]);
 
-    conversationStore.commitTurn(context.channelId, [
-        storedUserMessage,
-        ...response.messages,
-    ]);
+                conversationStore.commitTurn(context.channelId, [
+                    storedUserMessage,
+                    ...response.messages,
+                ]);
 
-    const responseText = rawText.trim();
-    return responseText || EMPTY_RESPONSE_FALLBACK;
+                const responseText = rawText.trim();
+                return responseText || EMPTY_RESPONSE_FALLBACK;
+            };
+
+            try {
+                return await executeAttempt(defaultTokenBudget);
+            } catch (error) {
+                const kind = classifyChatError(error);
+                console.error(`[Chat] Turn failed (${kind}):`, error);
+
+                if (kind === "context_length") {
+                    try {
+                        console.warn("[Chat] Retrying with aggressive token budget pruning");
+                        return await executeAttempt(Math.max(2_048, Math.floor(defaultTokenBudget * 0.5)));
+                    } catch (retryError) {
+                        console.error("[Chat] Context-length retry failed:", retryError);
+                        return getInCharacterErrorFallback(classifyChatError(retryError));
+                    }
+                }
+
+                if (kind === "rate_limit_or_server") {
+                    try {
+                        console.warn(`[Chat] Retrying after ${RETRY_BACKOFF_MS}ms backoff`);
+                        await delay(RETRY_BACKOFF_MS);
+                        return await executeAttempt(defaultTokenBudget);
+                    } catch (retryError) {
+                        console.error("[Chat] Backoff retry failed:", retryError);
+                        return getInCharacterErrorFallback(classifyChatError(retryError));
+                    }
+                }
+
+                return getInCharacterErrorFallback(kind);
+            }
+        });
+    } catch (error) {
+        if (error instanceof SessionQueueFullError) {
+            console.warn(`[Chat] ${error.message}`);
+            return getInCharacterErrorFallback("queue_full");
+        }
+        console.error("[Chat] Unexpected queue error:", error);
+        return getInCharacterErrorFallback(classifyChatError(error));
+    }
 }
 
 /**
@@ -285,31 +456,88 @@ export async function* chatWithAIStream(
     context: ChatContext,
     textPrompt: string,
 ): AsyncGenerator<string, string, void> {
-    const {
-        activeAgent,
-        history,
-        userMessage,
-        storedUserMessage,
-    } = await prepareChatTurn(context, textPrompt);
-
-    const streamResult = await activeAgent.stream({
-        messages: [...history, userMessage],
-    });
-
-    let accumulated = "";
-    for await (const delta of streamResult.textStream) {
-        if (delta) {
-            accumulated += delta;
-            yield delta;
-        }
+    let release: (() => void) | null = null;
+    try {
+        release = await sessionQueue.acquire(context.channelId);
+    } catch (error) {
+        const kind = classifyChatError(error);
+        const fallback = getInCharacterErrorFallback(kind);
+        console.warn(`[ChatStream] Failed to acquire session queue (${kind}):`, error);
+        yield fallback;
+        return fallback;
     }
 
-    const response = await streamResult.response;
-    conversationStore.commitTurn(context.channelId, [
-        storedUserMessage,
-        ...response.messages,
-    ]);
+    try {
+        const {
+            activeTools,
+            instructions,
+            history,
+            userMessage,
+            storedUserMessage,
+        } = await prepareChatTurn(context, textPrompt);
 
-    const finalText = accumulated.trim();
-    return finalText || EMPTY_RESPONSE_FALLBACK;
+        let tokenBudget = defaultTokenBudget;
+        let retried = false;
+
+        while (true) {
+            let accumulated = "";
+            try {
+                const turnAgent = createTurnAgent(
+                    activeTools,
+                    instructions,
+                    tokenBudget,
+                    defaultSoftDeadlineMs,
+                );
+                const streamResult = await turnAgent.stream({
+                    messages: [...history, userMessage],
+                    abortSignal: AbortSignal.timeout(defaultHardDeadlineMs),
+                });
+
+                for await (const delta of streamResult.textStream) {
+                    if (delta) {
+                        accumulated += delta;
+                        yield delta;
+                    }
+                }
+
+                const response = await streamResult.response;
+                conversationStore.commitTurn(context.channelId, [
+                    storedUserMessage,
+                    ...response.messages,
+                ]);
+
+                const finalText = accumulated.trim();
+                return finalText || EMPTY_RESPONSE_FALLBACK;
+            } catch (error) {
+                const kind = classifyChatError(error);
+                console.error(`[ChatStream] Turn failed (${kind}):`, error);
+
+                // Only attempt self-healing retry if nothing has been streamed to the caller yet
+                if (accumulated.length === 0 && !retried) {
+                    if (kind === "context_length") {
+                        retried = true;
+                        tokenBudget = Math.max(2_048, Math.floor(defaultTokenBudget * 0.5));
+                        console.warn("[ChatStream] Retrying with aggressive token budget pruning");
+                        continue;
+                    }
+                    if (kind === "rate_limit_or_server") {
+                        retried = true;
+                        console.warn(`[ChatStream] Retrying after ${RETRY_BACKOFF_MS}ms backoff`);
+                        await delay(RETRY_BACKOFF_MS);
+                        continue;
+                    }
+                }
+
+                if (accumulated.trim()) {
+                    return accumulated.trim();
+                }
+
+                const fallback = getInCharacterErrorFallback(kind);
+                yield fallback;
+                return fallback;
+            }
+        }
+    } finally {
+        release();
+    }
 }
