@@ -1,13 +1,20 @@
 import {describe, expect, it} from "bun:test";
-import {tool} from "ai";
+import {APICallError, tool, type ModelMessage} from "ai";
 import {z} from "zod";
 import {
     buildToolSet,
+    classifyChatError,
     ConversationStore,
+    estimateMessageTokens,
+    estimateTokens,
     filterWebTools,
+    formatStoredUserMessage,
+    getInCharacterErrorFallback,
+    pruneMessagesForBudget,
     stripReasoningContentFromMessages,
     webExcludedTools,
 } from "../src/agents/helpers.ts";
+import {SessionQueueFullError} from "../src/utils/sessionQueue.ts";
 import {createCurrentTimeTool} from "../src/agents/tools/currentDatetime.ts";
 import {createCodeExecutionTool} from "../src/agents/tools/codeExecution.ts";
 
@@ -195,5 +202,133 @@ describe("ConversationStore", () => {
         const history = store.getHistory("c1", 1002);
         expect(history).toHaveLength(3);
         expect(history[0]).toEqual({role: "user", content: "q2"});
+    });
+});
+
+describe("pruneMessagesForBudget", () => {
+    it("estimates tokens conservatively for CJK and ASCII text", () => {
+        expect(estimateTokens("")).toBe(0);
+        expect(estimateTokens("hello world")).toBeGreaterThan(0);
+        expect(estimateTokens("繁體中文測試")).toBeGreaterThanOrEqual(6);
+        expect(estimateMessageTokens({role: "user", content: "hi"})).toBeGreaterThan(4);
+    });
+
+    it("compresses oversized tool outputs from earlier turns while keeping latest turn intact", () => {
+        const bigOutput = "A".repeat(4000);
+        const messages: ModelMessage[] = [
+            {role: "user", content: "turn 1"},
+            {
+                role: "tool",
+                content: [{
+                    type: "tool-result",
+                    toolCallId: "call_1",
+                    toolName: "browser_extract",
+                    output: {type: "text", value: bigOutput},
+                }],
+            },
+            {role: "assistant", content: "done 1"},
+            {role: "user", content: "turn 2"},
+            {
+                role: "tool",
+                content: [{
+                    type: "tool-result",
+                    toolCallId: "call_2",
+                    toolName: "browser_extract",
+                    output: {type: "text", value: bigOutput},
+                }],
+            },
+        ];
+
+        const pruned = pruneMessagesForBudget(messages, 1400);
+        const firstTool = pruned.find((m) => m.role === "tool");
+        expect(firstTool).toBeDefined();
+        const serialized = JSON.stringify(pruned);
+        expect(serialized).toContain("...(truncated)");
+        // Latest turn tool result stays intact
+        expect(JSON.stringify(pruned[pruned.length - 1])).toContain("A".repeat(3000));
+    });
+
+    it("drops oldest complete turns when compression alone still exceeds budget", () => {
+        const messages: ModelMessage[] = [
+            {role: "system", content: "sys"},
+            {role: "user", content: "一".repeat(200)},
+            {role: "assistant", content: "二".repeat(200)},
+            {role: "user", content: "三".repeat(200)},
+            {role: "assistant", content: "四".repeat(200)},
+            {role: "user", content: "latest"},
+        ];
+
+        const pruned = pruneMessagesForBudget(messages, 100);
+        expect(pruned[0]).toEqual({role: "system", content: "sys"});
+        expect(pruned[pruned.length - 1]).toEqual({role: "user", content: "latest"});
+        expect(pruned.length).toBeLessThan(messages.length);
+    });
+});
+
+describe("classifyChatError and getInCharacterErrorFallback", () => {
+    it("classifies queue full, timeout, context length, rate limit, and server errors", () => {
+        expect(classifyChatError(new SessionQueueFullError("ch", 3))).toBe("queue_full");
+
+        const timeoutErr = new Error("The operation was aborted due to timeout");
+        timeoutErr.name = "TimeoutError";
+        expect(classifyChatError(timeoutErr)).toBe("timeout");
+
+        const contextErr = new APICallError({
+            message: "This model's maximum context length is 128000 tokens",
+            url: "https://example.com/v1/chat/completions",
+            requestBodyValues: {},
+            statusCode: 400,
+        });
+        expect(classifyChatError(contextErr)).toBe("context_length");
+
+        const rateLimitErr = new APICallError({
+            message: "Too Many Requests",
+            url: "https://example.com/v1/chat/completions",
+            requestBodyValues: {},
+            statusCode: 429,
+        });
+        expect(classifyChatError(rateLimitErr)).toBe("rate_limit_or_server");
+
+        const serverErr = new APICallError({
+            message: "Bad Gateway",
+            url: "https://example.com/v1/chat/completions",
+            requestBodyValues: {},
+            statusCode: 502,
+        });
+        expect(classifyChatError(serverErr)).toBe("rate_limit_or_server");
+
+        expect(classifyChatError(new Error("something unexpected"))).toBe("unknown");
+    });
+
+    it("returns Traditional Chinese in-character fallbacks without English errors", () => {
+        const kinds = [
+            "queue_full",
+            "context_length",
+            "rate_limit_or_server",
+            "timeout",
+            "unknown",
+        ] as const;
+        for (const kind of kinds) {
+            const msg = getInCharacterErrorFallback(kind);
+            expect(msg.length).toBeGreaterThan(5);
+            expect(/[A-Za-z]/.test(msg)).toBe(false);
+        }
+    });
+});
+
+describe("formatStoredUserMessage", () => {
+    it("attaches minimal JSON author context without ephemeral fields", () => {
+        const formatted = formatStoredUserMessage("我剛買了新顯卡", {
+            authorId: "471003346170413057",
+            authorName: "迪火本火",
+        });
+        expect(formatted).toBe(
+            "{\"context\":{\"authorId\":\"471003346170413057\",\"authorName\":\"迪火本火\"}}\x1e\n\n我剛買了新顯卡",
+        );
+    });
+
+    it("returns raw prompt when author is anonymous or missing", () => {
+        expect(formatStoredUserMessage("哈囉")).toBe("哈囉");
+        expect(formatStoredUserMessage("哈囉", {authorId: "(none)", authorName: "Anonymous"})).toBe("哈囉");
     });
 });

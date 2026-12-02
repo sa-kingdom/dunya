@@ -1,4 +1,6 @@
-import type {ModelMessage, ToolSet} from "ai";
+import {APICallError, type ModelMessage, type ToolSet} from "ai";
+import {SessionQueueFullError} from "../utils/sessionQueue.ts";
+import {toPromptWithContext} from "../utils/text.ts";
 
 export interface ConversationEntry {
     batches: ModelMessage[][];
@@ -243,4 +245,296 @@ export function filterWebTools(allTools: ToolSet): ToolSet {
         }
     }
     return filtered;
+}
+
+const MAX_OLD_TOOL_RESULT_CHARS = 1500;
+const TOOL_RESULT_PREVIEW_CHARS = 400;
+
+/**
+ * Estimate token count for a plain string using a conservative heuristic
+ * that accounts for both CJK and ASCII text.
+ * @param text - Input text to estimate.
+ * @returns Estimated token count.
+ */
+export function estimateTokens(text: string): number {
+    if (!text) return 0;
+    let cjkChars = 0;
+    for (let i = 0; i < text.length; i++) {
+        if (text.charCodeAt(i) > 0x7f) {
+            cjkChars += 1;
+        }
+    }
+    const asciiChars = text.length - cjkChars;
+    return Math.ceil(cjkChars * 1.5 + asciiChars / 4);
+}
+
+/**
+ * Estimate token count for a single ModelMessage.
+ * @param message - Conversation message.
+ * @returns Estimated token count including minimal framing overhead.
+ */
+export function estimateMessageTokens(message: ModelMessage): number {
+    const baseOverhead = 4;
+    if (typeof message.content === "string") {
+        return baseOverhead + estimateTokens(message.content);
+    }
+    if (Array.isArray(message.content)) {
+        let total = baseOverhead;
+        for (const part of message.content) {
+            if (!part || typeof part !== "object") continue;
+            const record = part as Record<string, unknown>;
+            if (typeof record.text === "string") {
+                total += estimateTokens(record.text);
+            } else if ("image" in record) {
+                total += 1600;
+            } else if ("input" in record || "args" in record) {
+                total += estimateTokens(JSON.stringify(record.input ?? record.args ?? {}));
+            } else if ("output" in record || "result" in record) {
+                const raw = record.output ?? record.result ?? "";
+                const serialized = typeof raw === "string" ? raw : JSON.stringify(raw);
+                total += estimateTokens(serialized);
+            } else {
+                total += estimateTokens(JSON.stringify(record));
+            }
+        }
+        return total;
+    }
+    return baseOverhead;
+}
+
+/**
+ * Truncate oversized content in an older tool message while keeping its
+ * tool-result structure valid for strict providers.
+ * @param message - Tool message to compress.
+ * @returns Compressed tool message (or original if already compact).
+ */
+function compressToolMessage(message: ModelMessage): ModelMessage {
+    if (message.role !== "tool" || !Array.isArray(message.content)) {
+        return message;
+    }
+
+    let changed = false;
+    const nextParts = message.content.map((part) => {
+        if (!part || typeof part !== "object") return part;
+        const record = part as Record<string, unknown>;
+        if (record.type !== "tool-result") return part;
+
+        const output = record.output as Record<string, unknown> | string | undefined;
+        if (output && typeof output === "object" && output.type === "text" && typeof output.value === "string") {
+            if (output.value.length > MAX_OLD_TOOL_RESULT_CHARS) {
+                changed = true;
+                return {
+                    ...record,
+                    output: {
+                        ...output,
+                        value: `${output.value.slice(0, TOOL_RESULT_PREVIEW_CHARS)}\n...(truncated)`,
+                    },
+                };
+            }
+        } else if (typeof output === "string" && output.length > MAX_OLD_TOOL_RESULT_CHARS) {
+            changed = true;
+            return {
+                ...record,
+                output: `${output.slice(0, TOOL_RESULT_PREVIEW_CHARS)}\n...(truncated)`,
+            };
+        }
+        return part;
+    });
+
+    if (!changed) return message;
+    return {
+        ...message,
+        content: nextParts,
+    } as ModelMessage;
+}
+
+/**
+ * Prune a message array to fit within a token budget.
+ * Stage 1 compresses oversized tool outputs from earlier turns.
+ * Stage 2 drops oldest complete user-turn units while preserving system messages
+ * and at least the latest turn.
+ * @param messages - Full message list for the current step.
+ * @param budget - Maximum allowed token budget.
+ * @returns Pruned message list safe for tool-call pairing.
+ */
+export function pruneMessagesForBudget(
+    messages: ModelMessage[],
+    budget: number,
+): ModelMessage[] {
+    if (messages.length === 0 || budget <= 0) {
+        return messages;
+    }
+
+    const totalTokens = (list: ModelMessage[]) =>
+        list.reduce((sum, msg) => sum + estimateMessageTokens(msg), 0);
+
+    if (totalTokens(messages) <= budget) {
+        return messages;
+    }
+
+    // Separate leading system messages from conversational turns
+    const systemMessages: ModelMessage[] = [];
+    const nonSystem: ModelMessage[] = [];
+    for (const msg of messages) {
+        if (msg.role === "system") {
+            systemMessages.push(msg);
+        } else {
+            nonSystem.push(msg);
+        }
+    }
+
+    // Find the start index of the most recent user message so current-turn tool outputs stay intact
+    let lastUserIndex = -1;
+    for (let i = nonSystem.length - 1; i >= 0; i--) {
+        if (nonSystem[i]?.role === "user") {
+            lastUserIndex = i;
+            break;
+        }
+    }
+
+    // Stage 1: Compress oversized older tool results
+    const compressed = nonSystem.map((msg, idx) =>
+        idx < lastUserIndex ? compressToolMessage(msg) : msg,
+    );
+
+    const afterCompress = [...systemMessages, ...compressed];
+    if (totalTokens(afterCompress) <= budget) {
+        return afterCompress;
+    }
+
+    // Stage 2: Group into complete turn units anchored at user messages and drop oldest turns
+    const turns: ModelMessage[][] = [];
+    let currentTurn: ModelMessage[] = [];
+    for (const msg of compressed) {
+        if (msg.role === "user" && currentTurn.length > 0) {
+            turns.push(currentTurn);
+            currentTurn = [msg];
+        } else {
+            currentTurn.push(msg);
+        }
+    }
+    if (currentTurn.length > 0) {
+        turns.push(currentTurn);
+    }
+
+    const systemTokens = totalTokens(systemMessages);
+    let remainingBudget = Math.max(0, budget - systemTokens);
+    const keptTurns: ModelMessage[][] = [];
+
+    for (let i = turns.length - 1; i >= 0; i--) {
+        const turn = turns[i]!;
+        const turnTokens = totalTokens(turn);
+        if (keptTurns.length === 0 || turnTokens <= remainingBudget) {
+            keptTurns.unshift(turn);
+            remainingBudget -= turnTokens;
+        } else {
+            break;
+        }
+    }
+
+    return [...systemMessages, ...keptTurns.flat()];
+}
+
+export type ChatErrorKind =
+    | "context_length"
+    | "rate_limit_or_server"
+    | "timeout"
+    | "queue_full"
+    | "unknown";
+
+/**
+ * Classify an error thrown during chat execution to drive retry and fallback behavior.
+ * @param err - Caught error value.
+ * @returns Normalized error category.
+ */
+export function classifyChatError(err: unknown): ChatErrorKind {
+    if (err instanceof SessionQueueFullError) {
+        return "queue_full";
+    }
+
+    const message = err instanceof Error ? err.message : String(err ?? "");
+    const errorName = err instanceof Error ? err.name : "";
+
+    if (
+        errorName === "TimeoutError" ||
+        errorName === "AbortError" ||
+        /aborted|timed?\s*out/i.test(message)
+    ) {
+        return "timeout";
+    }
+
+    if (APICallError.isInstance(err)) {
+        const statusCode = err.statusCode;
+        const body = `${err.message} ${err.responseBody ?? ""}`;
+        if (
+            statusCode === 400 &&
+            /context\s*length|maximum\s*context|token\s*limit|too\s*many\s*tokens|prompt\s*is\s*too\s*long/i.test(body)
+        ) {
+            return "context_length";
+        }
+        if (statusCode === 429 || (statusCode !== undefined && statusCode >= 500)) {
+            return "rate_limit_or_server";
+        }
+    }
+
+    if (/context\s*length|maximum\s*context|too\s*many\s*tokens/i.test(message)) {
+        return "context_length";
+    }
+
+    return "unknown";
+}
+
+/**
+ * Return an in-character Traditional Chinese fallback message for a classified error.
+ * Strictly avoids emojis, kaomoji, Simplified Chinese, and English error strings.
+ * @param kind - Classified error category.
+ * @returns User-facing fallback response string.
+ */
+export function getInCharacterErrorFallback(kind: ChatErrorKind): string {
+    switch (kind) {
+    case "queue_full":
+        return "等一下啦 這邊同時太多人在找我講話 你過幾秒再叫我";
+    case "context_length":
+        return "這串對話太長我腦袋裝不下了 你用重設對話清一下再問我吧";
+    case "rate_limit_or_server":
+        return "這邊暫時卡住了 你等一下再問我一次";
+    case "timeout":
+        return "剛想太久卡住了 你簡短一點再問我一次看看";
+    default:
+        return "這邊突然卡住了 你等一下再問我一次";
+    }
+}
+
+export interface StoredAuthorInfo {
+    authorId?: string;
+    authorName?: string;
+}
+
+/**
+ * Format a user message for persistent conversation history with minimal static
+ * author attribution in Dunya's JSON context style, omitting all ephemeral fields.
+ * @param textPrompt - Clean user prompt text.
+ * @param author - Optional static author metadata.
+ * @returns Formatted user message string for conversation history.
+ */
+export function formatStoredUserMessage(
+    textPrompt: string,
+    author?: StoredAuthorInfo,
+): string {
+    const minimalContext: Record<string, string> = {};
+    const authorId = author?.authorId?.trim();
+    const authorName = author?.authorName?.trim();
+
+    if (authorId && authorId !== "(none)") {
+        minimalContext.authorId = authorId;
+    }
+    if (authorName && authorName !== "Anonymous") {
+        minimalContext.authorName = authorName;
+    }
+
+    if (Object.keys(minimalContext).length === 0) {
+        return textPrompt;
+    }
+
+    return toPromptWithContext(textPrompt, minimalContext);
 }
