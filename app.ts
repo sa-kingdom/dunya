@@ -6,6 +6,7 @@ import {APP_NAME as appName} from "./src/init/const.ts";
 import {getFallback, getOverview} from "./src/config.ts";
 import {initialize as initDiscord, Events as discordEvents} from "./src/init/discord.ts";
 import {initializePromise as initSequelize} from "./src/init/sequelize.ts";
+import {startScheduler} from "./src/init/scheduler.ts";
 import {rootRouter} from "./src/init/router.ts";
 
 // CLI options
@@ -80,6 +81,9 @@ const loadRoutes = async (routerNames: string[]): Promise<void> => {
 
         // Load all routes
         await loadRoutes(routerNames);
+
+        // Start the scheduled job runner (after Discord + DB are ready)
+        await startScheduler();
 
         // Start HTTP server
         const port = Number(getFallback("PORT", getFallback("HTTP_PORT", "3000")));

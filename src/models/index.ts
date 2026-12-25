@@ -7,6 +7,7 @@ import Member from "./member.ts";
 import Role from "./role.ts";
 import "./soul.ts";
 import "./webhookSubscription.ts";
+import "./scheduledJob.ts";
 
 Discussion.belongsTo(User);
 Discussion.hasMany(Post);

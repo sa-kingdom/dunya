@@ -10,6 +10,7 @@ import {createOpenAICompatible} from "@ai-sdk/openai-compatible";
 
 import {get, getFallback, getMust} from "../config.ts";
 import {toPromptWithContext} from "../utils/text.ts";
+import {toolContext} from "../utils/toolContext.ts";
 import {SessionQueue, SessionQueueFullError} from "../utils/sessionQueue.ts";
 import Soul from "../models/soul.ts";
 import {
@@ -62,6 +63,12 @@ import {
     createDiscussionSearchTool,
     createDiscussionGetDetailTool,
     createDiscussionListBoardsTool,
+    createScheduleListJobsTool,
+    createScheduleCreateJobTool,
+    createScheduleUpdateJobTool,
+    createScheduleDisableJobTool,
+    createScheduleEnableJobTool,
+    createScheduleDeleteJobTool,
 } from "./tools/index.ts";
 
 const SETTINGS_FILE_PATH = "settings.txt";
@@ -174,6 +181,12 @@ const tools: ToolSet = buildToolSet({
     discussion_search: createDiscussionSearchTool(),
     discussion_get_detail: createDiscussionGetDetailTool(),
     discussion_list_boards: createDiscussionListBoardsTool(),
+    schedule_list_jobs: createScheduleListJobsTool(),
+    schedule_create_job: createScheduleCreateJobTool(),
+    schedule_update_job: createScheduleUpdateJobTool(),
+    schedule_disable_job: createScheduleDisableJobTool(),
+    schedule_enable_job: createScheduleEnableJobTool(),
+    schedule_delete_job: createScheduleDeleteJobTool(),
 });
 
 const webTools: ToolSet = filterWebTools(tools);
@@ -385,22 +398,24 @@ export async function chatWithAI(
                     tokenBudget,
                     defaultSoftDeadlineMs,
                 );
-                const streamResult = await turnAgent.stream({
-                    messages: [...history, userMessage],
-                    abortSignal: AbortSignal.timeout(defaultHardDeadlineMs),
+                return toolContext.run({channelId: context.channelId}, async () => {
+                    const streamResult = await turnAgent.stream({
+                        messages: [...history, userMessage],
+                        abortSignal: AbortSignal.timeout(defaultHardDeadlineMs),
+                    });
+                    const [rawText, response] = await Promise.all([
+                        streamResult.text,
+                        streamResult.response,
+                    ]);
+
+                    conversationStore.commitTurn(context.channelId, [
+                        storedUserMessage,
+                        ...response.messages,
+                    ]);
+
+                    const responseText = rawText.trim();
+                    return responseText || EMPTY_RESPONSE_FALLBACK;
                 });
-                const [rawText, response] = await Promise.all([
-                    streamResult.text,
-                    streamResult.response,
-                ]);
-
-                conversationStore.commitTurn(context.channelId, [
-                    storedUserMessage,
-                    ...response.messages,
-                ]);
-
-                const responseText = rawText.trim();
-                return responseText || EMPTY_RESPONSE_FALLBACK;
             };
 
             try {
@@ -468,6 +483,11 @@ export async function* chatWithAIStream(
     }
 
     try {
+        // Propagate the current channel to tools (e.g. scheduler defaults).
+        // enterWith is used instead of run() because this is an async
+        // generator whose body executes lazily during iteration.
+        toolContext.enterWith({channelId: context.channelId});
+
         const {
             activeTools,
             instructions,

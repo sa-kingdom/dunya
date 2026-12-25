@@ -182,6 +182,12 @@ export const webExcludedTools = new Set([
     "soul_find",
     "soul_replace",
     "soul_clear",
+    "schedule_list_jobs",
+    "schedule_create_job",
+    "schedule_update_job",
+    "schedule_disable_job",
+    "schedule_enable_job",
+    "schedule_delete_job",
 ]);
 
 /**
