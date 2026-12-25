@@ -11,6 +11,7 @@ import {createOpenAICompatible} from "@ai-sdk/openai-compatible";
 import {get, getFallback, getMust} from "../config.ts";
 import {toPromptWithContext} from "../utils/text.ts";
 import {toolContext} from "../utils/toolContext.ts";
+import {buildSkillsPrompt, listSkills} from "../skills/manager.ts";
 import {SessionQueue, SessionQueueFullError} from "../utils/sessionQueue.ts";
 import Soul from "../models/soul.ts";
 import {
@@ -58,7 +59,8 @@ import {
     createBrowserExtractTool,
     createOpenWeatherMapTool,
     createCodeExecutionTool,
-    createKnowledgeRetrievalTool,
+    createListSkillsTool,
+    createReadSkillTool,
     createDiscussionGetHotTopics,
     createDiscussionSearchTool,
     createDiscussionGetDetailTool,
@@ -176,7 +178,8 @@ const tools: ToolSet = buildToolSet({
     browser_extract: createBrowserExtractTool(get("TAVILY_API_KEY")),
     open_weather: createOpenWeatherMapTool(get("OPENWEATHER_API_KEY")),
     code_execution: createCodeExecutionTool(),
-    retrieve_knowledge: createKnowledgeRetrievalTool(),
+    list_skills: createListSkillsTool(),
+    read_skill: createReadSkillTool(),
     discussion_get_hot_topics: createDiscussionGetHotTopics(),
     discussion_search: createDiscussionSearchTool(),
     discussion_get_detail: createDiscussionGetDetailTool(),
@@ -307,7 +310,11 @@ async function prepareChatTurn(
     storedUserMessage: ModelMessage;
 }> {
     const history = conversationStore.prepareTurn(context.channelId);
-    const instructions = loadSystemPrompt();
+    const baseInstructions = loadSystemPrompt();
+    const skillsInstructions = buildSkillsPrompt(listSkills());
+    const instructions = [baseInstructions, skillsInstructions]
+        .filter(Boolean)
+        .join("\n\n");
     const soulContent = await readSoul();
 
     const authorName = context.displayName || context.authorUsername || "Anonymous";
